@@ -1,0 +1,14 @@
+menu "Configuration"
+	depends on PACKAGE_zebra
+
+config ZEBRA_ENABLE_DEBUG
+	bool "Build in debug mode"
+	depends on PACKAGE_zebra
+	default n
+
+config ZEBRA_ENABLE_SELFTEST
+	bool "Build a self test program"
+	depends on PACKAGE_zebra
+	default n
+
+endmenu

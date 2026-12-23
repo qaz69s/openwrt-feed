@@ -1,0 +1,29 @@
+{
+	"admin/vpn/zebra": {
+		"title": "Zebra",
+		"order": 90,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-zebra" ],
+			"uci": { "zebra": true }
+		}
+	},
+	"admin/vpn/zebra/config": {
+		"title": "Configuration",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "zebra/config"
+		}
+	},
+	"admin/vpn/zebra/interface": {
+		"title": "Interface info",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "zebra/interface"
+		}
+	}
+}

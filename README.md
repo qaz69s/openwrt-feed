@@ -4,7 +4,7 @@ OpenWrt 25.12 (apk) 插件汇总源，GitHub Actions 用官方 SDK 编译，发�
 
 ## 包含的插件（每个 OpenWrt-xxx 目录：二进制包 + luci-app）
 ant, bunny, cputemp(luci only), dae, deer, dove, duck, horse, hun, joey, kiwi, komari, kun,
-monkey, panda, panda-rust, panda-zig, pi, sheep, sun, tiger, turkey, zerotier（均含 luci-app-*）
+monkey, panda, panda-rust, panda-zig, pi, sheep, sun, tiger, turkey, zebra（原 zerotier，已改名避免与官方冲突）（均含 luci-app-*）
 
 ## 仓库 Secrets / Variables
 - `PRIVATE_KEY`：apk 源签名私钥（`openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem`）

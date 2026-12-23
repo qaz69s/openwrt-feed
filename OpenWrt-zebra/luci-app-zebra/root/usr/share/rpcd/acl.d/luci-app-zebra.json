@@ -1,0 +1,20 @@
+{
+	"luci-app-zebra": {
+		"description": "Grant access to Zebra configuration",
+		"read": {
+			"file": {
+				"/sbin/ifconfig": [ "exec" ]
+			},
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "zebra" ]
+		},
+		"write": {
+			"ubus": {
+				"rc": [ "init" ]
+			},
+			"uci": [ "zebra" ]
+		}
+	}
+}

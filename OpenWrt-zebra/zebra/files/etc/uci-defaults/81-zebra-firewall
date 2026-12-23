@@ -1,0 +1,30 @@
+#!/bin/sh
+
+FW_PATH="/var/run/zebra/_fw4"
+
+uci -q batch <<-EOF > "/dev/null"
+	delete firewall.zebra_input
+	set firewall.zebra_input="include"
+	set firewall.zebra_input.type="nftables"
+	set firewall.zebra_input.path="$FW_PATH/input.nft"
+	set firewall.zebra_input.position="chain-pre"
+	set firewall.zebra_input.chain="input"
+
+	delete firewall.zebra_srcnat
+	set firewall.zebra_srcnat="include"
+	set firewall.zebra_srcnat.type="nftables"
+	set firewall.zebra_srcnat.path="$FW_PATH/srcnat.nft"
+	set firewall.zebra_srcnat.position="chain-pre"
+	set firewall.zebra_srcnat.chain="srcnat"
+
+	delete firewall.zebra_forward
+	set firewall.zebra_forward="include"
+	set firewall.zebra_forward.type="nftables"
+	set firewall.zebra_forward.path="$FW_PATH/forward.nft"
+	set firewall.zebra_forward.position="chain-pre"
+	set firewall.zebra_forward.chain="forward"
+
+	commit firewall
+EOF
+
+exit 0

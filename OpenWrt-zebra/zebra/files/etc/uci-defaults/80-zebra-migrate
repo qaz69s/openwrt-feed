@@ -1,0 +1,10 @@
+#!/bin/sh
+# One-time import of an existing /etc/config/zerotier into /etc/config/zebra
+[ -f /etc/config/zerotier ] || exit 0
+[ "$(uci -q get zebra.global.secret)" = "" ] || exit 0
+grep -q "^config zerotier 'global'" /etc/config/zerotier || exit 0
+sed -e "s/^config zerotier 'global'/config zebra 'global'/" \
+    -e "s#'/etc/zerotier.conf'#'/etc/zebra.conf'#" \
+    -e "s#'/etc/zerotier'#'/etc/zebra'#" /etc/config/zerotier > /etc/config/zebra
+[ -d /etc/zerotier ] && [ ! -e /etc/zebra ] && cp -a /etc/zerotier /etc/zebra
+exit 0

@@ -1,0 +1,7 @@
+#!/bin/sh
+
+[ "$ACTION" = "add" ] || exit 0
+echo "$DEVICENAME" | grep -Eq "^zt" || exit 0
+
+[ "$(uci -q get zebra.global.enabled)" = "1" ] || exit 0
+zebra-fw4 -i "$DEVICENAME"
