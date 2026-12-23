@@ -44,19 +44,16 @@ jobs:
             logs/
           if-no-files-found: warn
 
-      - name: Upload to Cloudflare R2
-        if: ${{ vars.R2_ENABLED == 'true' }}
+      - name: Deploy to VPS
         env:
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           FULL: ${{ matrix.arch }}
         run: |
+          if [ -z "$VPS_SSH_KEY" ]; then echo "VPS_SSH_KEY not set, skip"; exit 0; fi
           A="${FULL%-*}"; V="${FULL##*-}"
-          aws s3 sync "bin/packages/$A/qaz69s/" \
-            "s3://$R2_BUCKET/$V/$A/" \
-            --endpoint-url "https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com" \
-            --delete
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps && chmod 600 ~/.ssh/id_vps
+          echo "[91.132.145.196]:23571 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2U0/fz9RGbYEkuVg7bNlPoi3phJ1QBonvGUXuju50a" > ~/.ssh/known_hosts
+          SSH="ssh -p 23571 -i ~/.ssh/id_vps"
+          $SSH feed@91.132.145.196 "mkdir -p www/$V/$A"
+          rsync -rlptvz --delete -e "$SSH" "bin/packages/$A/qaz69s/" "feed@91.132.145.196:www/$V/$A/"
