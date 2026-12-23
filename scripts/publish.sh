@@ -32,8 +32,24 @@ NURL=$(jq -r --arg p "$NPAT" '.assets[] | select(.name|test($p)) | .browser_down
 rm -f /tmp/nikki.apk
 if [ -n "$NURL" ]; then curl -sL -o /tmp/nikki.apk "$NURL"; else echo "nikki: no asset for $A"; fi
 
+SSH="ssh -p 23571 -i $HOME/.ssh/id_vps"
+if [ -n "${VPS_SSH_KEY:-}" ]; then
+	install -m 700 -d ~/.ssh
+	printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps && chmod 600 ~/.ssh/id_vps
+	echo "[91.132.145.196]:23571 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2U0/fz9RGbYEkuVg7bNlPoi3phJ1QBonvGUXuju50a" > ~/.ssh/known_hosts
+fi
+
 for V in $VERS; do
 	D="$OUT/$V/$A"; mkdir -p "$D"
+	if [ -n "${PACKAGES:-}" ] && [ -n "${VPS_SSH_KEY:-}" ]; then
+		# incremental: start from what is already published, drop old copies of rebuilt packages
+		rsync -rlpt -e "$SSH" "feed@91.132.145.196:www/$V/$A/" "$D/" 2>/dev/null || true
+		rm -f "$D"/packages.adb "$D"/vmlinux-btf-*.apk "$D"/luci-app-nikki-concord-*.apk
+		for P in $PACKAGES; do
+			rm -f "$D/$P"-[0-9]*.apk
+			case "$P" in luci-app-*) rm -f "$D/luci-i18n-${P#luci-app-}"-*.apk ;; esac
+		done
+	fi
 	cp "$SRC"/*.apk "$D"/
 	U=$(jq -r --arg s "-$A-openwrt-$V.apk" '[.[].assets[] | select(.name|endswith($s))][0].browser_download_url // empty' /tmp/btf.json)
 	if [ -n "$U" ]; then curl -sL -o "$D/$(basename "$U")" "$U"; else echo "vmlinux-btf: none for $V/$A"; fi
@@ -44,10 +60,6 @@ for V in $VERS; do
 done
 
 [ -n "${VPS_SSH_KEY:-}" ] || { echo "VPS_SSH_KEY not set, skip deploy"; exit 0; }
-install -m 700 -d ~/.ssh
-printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps && chmod 600 ~/.ssh/id_vps
-echo "[91.132.145.196]:23571 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2U0/fz9RGbYEkuVg7bNlPoi3phJ1QBonvGUXuju50a" > ~/.ssh/known_hosts
-SSH="ssh -p 23571 -i $HOME/.ssh/id_vps"
 for V in $VERS; do
 	$SSH feed@91.132.145.196 "mkdir -p www/$V/$A"
 	rsync -rlptz --delete -e "$SSH" "$OUT/$V/$A/" "feed@91.132.145.196:www/$V/$A/"

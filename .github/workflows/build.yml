@@ -3,6 +3,7 @@ name: build-feed
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md']
   workflow_dispatch:
   schedule:
     - cron: '0 19 * * 0'
@@ -24,6 +25,25 @@ jobs:
           df -h /
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed plugins
+        id: changes
+        run: |
+          P=""
+          B="${{ github.event.before }}"
+          if [ "${{ github.event_name }}" = push ] && [ -n "$B" ] && [ "$B" != 0000000000000000000000000000000000000000 ] && git cat-file -e "$B" 2>/dev/null; then
+            F=$(git diff --name-only "$B" "${{ github.sha }}")
+            if [ -n "$F" ] && ! echo "$F" | grep -qvE '^OpenWrt-[^/]+/'; then
+              for d in $(echo "$F" | cut -d/ -f1 | sort -u); do
+                [ -d "$d" ] && for s in "$d"/*/; do [ -f "$s/Makefile" ] && P="$P $(basename "$s")"; done
+              done
+            fi
+          fi
+          P=$(echo $P)
+          echo "Changed packages: ${P:-<full build>}"
+          echo "packages=$P" >> "$GITHUB_OUTPUT"
 
       - name: Build all packages with OpenWrt SDK
         uses: ./.github/actions/sdk
@@ -35,6 +55,8 @@ jobs:
           IGNORE_ERRORS: 1
           NO_SHFMT_CHECK: 1
           V: s
+          PACKAGES: ${{ steps.changes.outputs.packages }}
+          NO_REFRESH_CHECK: 1
           LLVM_BPF_URL: https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/llvm-bpf-21.1.6.Linux-x86_64.tar.zst
 
       - name: Upload artifacts
@@ -52,4 +74,5 @@ jobs:
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           FULL: ${{ matrix.arch }}
+          PACKAGES: ${{ steps.changes.outputs.packages }}
         run: ./scripts/publish.sh "${FULL%-*}"
