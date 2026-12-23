@@ -23,9 +23,6 @@ else
   PANDA_ASSET:=panda-rust
 endif
 
-PKG_SOURCE:=$(PANDA_ASSET)
-PKG_SOURCE_URL:=https://github.com/qaz69s/panda-rust/releases/download/v$(PKG_VERSION)/
-PKG_HASH:=skip
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
@@ -49,7 +46,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	cp $(DL_DIR)/$(PKG_SOURCE) $(PKG_BUILD_DIR)/panda-rust
+	cp ./prebuilt/$(PANDA_ASSET) $(PKG_BUILD_DIR)/panda-rust
 	chmod 0755 $(PKG_BUILD_DIR)/panda-rust
 endef
 

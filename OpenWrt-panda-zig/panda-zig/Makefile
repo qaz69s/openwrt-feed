@@ -22,9 +22,6 @@ else ifneq ($(filter x86_64%,$(ARCH)),)
   PANDA_ASSET:=panda-zig-x86_64
 endif
 
-PKG_SOURCE:=$(PANDA_ASSET)
-PKG_SOURCE_URL:=https://github.com/qaz69s/panda-zig/releases/download/v$(PKG_VERSION)/
-PKG_HASH:=skip
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
@@ -48,7 +45,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	cp $(DL_DIR)/$(PKG_SOURCE) $(PKG_BUILD_DIR)/panda-zig
+	cp ./prebuilt/$(PANDA_ASSET) $(PKG_BUILD_DIR)/panda-zig
 	chmod 0755 $(PKG_BUILD_DIR)/panda-zig
 endef
 
