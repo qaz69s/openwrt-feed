@@ -2,7 +2,7 @@
 
 OpenWrt 25.12 (apk) 插件汇总源，GitHub Actions 用官方 SDK 编译，发布到 Cloudflare R2。
 
-## 包含的插件
+## 包含的插件（每个 OpenWrt-xxx 目录：二进制包 + luci-app）
 ant, bunny, cputemp(luci only), dae, deer, dove, duck, horse, hun, joey, kiwi, komari, kun,
 monkey, panda, panda-rust, panda-zig, pi, sheep, sun, tiger, turkey, zerotier（均含 luci-app-*）
 
