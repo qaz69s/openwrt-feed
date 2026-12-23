@@ -187,6 +187,11 @@ else
 		exit
 	fi
 
+	group "bpf diag"
+	grep -E "joey|BPF|LLVM" .config || true
+	grep -A14 "config PACKAGE_joey$" tmp/.config-package.in || true
+	endgroup
+
 	make \
 		-f .config \
 		-f tmp/.packagedeps \
