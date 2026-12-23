@@ -90,6 +90,14 @@ if [ -z "$PACKAGES" ]; then
 		endgroup
 	done
 
+	# qaz69s: diagnose why eBPF packages (joey) are skipped
+	group "bpf diag"
+	make defconfig >/dev/null 2>&1 || true
+	grep -E "joey|BPF|LLVM" .config || true
+	grep -A14 "config PACKAGE_joey$" tmp/.config-package.in || true
+	ls -la llvm-bpf staging_dir/host/ 2>&1 | head -20 || true
+	endgroup
+
 	RET=0
 
 	make \
