@@ -1,0 +1,38 @@
+{
+	"luci-app-horse": {
+		"description": "Grant UCI access to LuCI app Horse",
+		"read": {
+			"ubus": {
+				"luci.horse": [
+					"getInitStatus",
+					"getMem"
+				]
+			},
+			"file": {
+				"/etc/horse/config.dae": [ "read" ],
+				"/etc/horse/*":          [ "read" ],
+				"/var/lib/honk/*":       [ "read" ],
+				"/var/log/horse.log":    [ "read" ]
+			},
+			"uci": [ "horse" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.horse": [
+					"setInitAction",
+					"clearLog"
+				],
+				"uci": [
+					"get",
+					"set",
+					"commit"
+				]
+			},
+			"file": {
+				"/etc/horse/config.dae": [ "write" ],
+				"/var/log/horse.log":    [ "write" ]
+			},
+			"uci": [ "horse" ]
+		}
+	}
+}

@@ -1,0 +1,316 @@
+#!/bin/sh
+
+readonly NAME="joey"
+readonly PROG="/usr/bin/dae"
+readonly LOG="/var/log/joey.log"
+
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+
+is_enabled()      { "/etc/init.d/${1}" enabled; }
+is_running()      { [ "$(ubus call service list "{ 'name': '$1' }" \
+                        | jsonfilter -q -e "@['$1'].instances[*].running" \
+                        | uniq)" = 'true' ]; }
+get_version()     { "$PROG" --version 2>/dev/null | awk 'NR==1{print $3}'; }
+print_json_bool() { json_init; json_add_boolean "$1" "$2"; json_dump; json_cleanup; }
+
+# ── get_init_status ────────────────────────────────────────────────────────────
+# 通过 ps + /proc 取进程 PID（不依赖 ubus JSON 转义）
+_get_dae_pid() {
+	local pid
+	# 方法1: ps 匹配 dae run 命令行
+	pid="$(ps 2>/dev/null | awk '$0~/[d]ae.*run/{print $1; exit}')"
+	# 方法2: pidof（OpenWrt busybox 支持）
+	[ -z "$pid" ] && pid="$(pidof dae 2>/dev/null | awk '{print $1}')"
+	echo "$pid"
+}
+
+# 接受可选 PID 参数，避免调用方重复执行 ps/pidof
+get_proc_uptime() {
+	local pid="${1:-$(_get_dae_pid)}"
+	[ -z "$pid" ] && { echo 0; return; }
+	local starttime sys_uptime
+	starttime="$(awk '{print $22}' /proc/"$pid"/stat 2>/dev/null)"
+	sys_uptime="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)"
+	[ -z "$starttime" ] || [ -z "$sys_uptime" ] && { echo 0; return; }
+	echo $(( sys_uptime - starttime / 100 ))
+}
+
+get_proc_mem_mb() {
+	local pid="${1:-$(_get_dae_pid)}"
+	[ -z "$pid" ] && { echo 0; return; }
+	# VmRSS 单位 kB，转成 MB 保留一位小数
+	awk '/VmRSS/{printf "%.1f", $2/1024; exit}' /proc/"$pid"/status 2>/dev/null || echo 0
+}
+
+get_init_status() {
+	local name="${1:-$NAME}"
+	local version; version="$(get_version)"
+	local running=0
+	is_running "$name" && running=1
+	local uptime=0 mem=0
+	if [ "$running" = "1" ]; then
+		# 优化: 只调用一次 _get_dae_pid，pid 结果复用给 uptime 和 mem
+		local pid; pid="$(_get_dae_pid)"
+		uptime="$(get_proc_uptime "$pid")"
+		mem="$(get_proc_mem_mb "$pid")"
+	fi
+	json_init
+	json_add_object "$name"
+	if is_enabled "$name"; then json_add_boolean 'enabled' '1'
+	else                        json_add_boolean 'enabled' '0'; fi
+	json_add_boolean 'running' "$running"
+	json_add_string  'version' "$version"
+	json_add_int     'uptime'  "${uptime:-0}"
+	json_add_string  'mem'     "${mem:-0}"
+	json_close_object
+	json_dump; json_cleanup
+}
+
+# ── get_mem ────────────────────────────────────────────────────────────────────
+# Bug fix: 前端已通过 getInitStatus 掌握 running 状态，此处无需重复调用 is_running()
+# (is_running 内部走 ubus call + jsonfilter，每秒触发代价较重)
+# 直接用 PID 判断进程是否存活，省去 ubus 调用
+get_mem() {
+	local pid mem
+	pid="$(_get_dae_pid)"
+	if [ -n "$pid" ]; then
+		mem="$(awk '/VmRSS/{printf "%.1f", $2/1024; exit}' /proc/"$pid"/status 2>/dev/null)"
+	fi
+	json_init
+	json_add_string 'mem' "${mem:-0}"
+	json_dump; json_cleanup
+}
+
+
+set_init_action() {
+	# 安全加固: 使用常量 $NAME 而非用户传入的 $name 拼接命令，
+	# 防止 name 参数含 shell 元字符时通过 eval 执行任意命令
+	local action="$1" cmd
+	case $action in
+		enable)
+			# Bug fix: 同步 UCI enabled=1，否则 reload_service() 会在 UCI 触发时
+			# 因为看到 enabled=0 而把已运行的服务 stop 掉，造成"设了自启但没自启"的现象
+			cmd="/etc/init.d/${NAME} enable \
+			  && uci set ${NAME}.settings.enabled=1 \
+			  && uci commit ${NAME}" ;;
+		disable)
+			cmd="/etc/init.d/${NAME} disable \
+			  && uci set ${NAME}.settings.enabled=0 \
+			  && uci commit ${NAME}" ;;
+		start|stop|restart)
+			cmd="/etc/init.d/${NAME} ${action}" ;;
+		reload_config)
+			# Bug fix: reload_config 在 init 脚本里不存在，应改用 hot_reload
+			cmd="/etc/init.d/${NAME} hot_reload" ;;
+		enable_start)
+			cmd="/etc/init.d/${NAME} enable \
+			  && uci set ${NAME}.settings.enabled=1 \
+			  && uci commit ${NAME} \
+			  && /etc/init.d/${NAME} start" ;;
+	esac
+	if [ -n "$cmd" ] && eval "$cmd" >/dev/null 2>&1; then
+		print_json_bool "result" '1'
+	else
+		print_json_bool "result" '0'
+	fi
+}
+
+# ── clear_log ──────────────────────────────────────────────────────────────────
+clear_log() {
+	if : > "$LOG" 2>/dev/null; then
+		print_json_bool "result" '1'
+	else
+		print_json_bool "result" '0'
+	fi
+}
+
+# ── Web 面板（dae 原生 API + doona 前端）──────────────────────────────────────
+PANEL_LOG="/tmp/joey_dashboard_download.log"
+PANEL_STATUS="/tmp/joey_dashboard_download.status"
+PANEL_SCRIPT="/usr/share/joey/download_dashboard.sh"
+
+# getPanelInfo: UCI 状态 + 面板文件是否就位 + 主配置是否已 include api.dae
+_panel_info() {
+	local enabled listen secret ui cfg host port has_ui=0 has_inc=0 running=0
+
+	config_load "$NAME"
+	config_get_bool enabled settings api_enabled 0
+	config_get listen  settings api_listen  '0.0.0.0:9527'
+	config_get secret  settings api_secret  ''
+	config_get ui      settings api_ui      '/etc/joey/doona'
+	config_get cfg     settings config_file '/etc/joey/config.dae'
+
+	host="${listen%:*}"
+	port="${listen##*:}"
+	[ -f "$ui/index.html" ] && has_ui=1
+	[ -f "$cfg" ] && grep -q 'api\.dae' "$cfg" 2>/dev/null && has_inc=1
+	is_running "$NAME" && running=1
+
+	json_init
+	json_add_boolean enabled      "$enabled"
+	json_add_string  listen       "$listen"
+	json_add_string  host         "$host"
+	json_add_string  port         "$port"
+	json_add_string  secret       "$secret"
+	json_add_string  ui           "$ui"
+	json_add_boolean has_ui       "$has_ui"
+	json_add_boolean has_secret   "$([ -n "$secret" ] && echo 1 || echo 0)"
+	json_add_boolean has_include  "$has_inc"
+	json_add_boolean running      "$running"
+	json_dump; json_cleanup
+}
+
+# setPanelState <0|1>: 开/关 API 监听并重启服务（api 段不能热重载）
+_panel_set_state() {
+	local on="$1"
+
+	uci -q set "${NAME}.settings.api_enabled=${on}" || { print_json_bool result 0; return; }
+	uci -q commit "$NAME"
+	/etc/init.d/"$NAME" restart >/dev/null 2>&1
+	print_json_bool result 1
+}
+
+# setPanelSecret <token>: 保存面板令牌。令牌完全由用户提供，LuCI 不生成。
+# dae 的 api.secret 只允许可见 ASCII（0x21..0x7e）、不含逗号，这里先卡住
+_panel_set_secret() {
+	local token="$1"
+
+	[ -n "$token" ] || { print_json_bool result 0; return; }
+	case "$token" in *,*) print_json_bool result 0; return ;; esac
+	printf '%s' "$token" | LC_ALL=C grep -q '[^!-~]' && { print_json_bool result 0; return; }
+
+	uci -q set "${NAME}.settings.api_secret=${token}" || { print_json_bool result 0; return; }
+	uci -q commit "$NAME"
+	print_json_bool result 1
+}
+
+# addPanelInclude: 老配置（conffile 保存在 /etc/config 之外的 config.dae）补 include
+_panel_add_include() {
+	local cfg tmp
+
+	config_load "$NAME"
+	config_get cfg settings config_file '/etc/joey/config.dae'
+
+	[ -f "$cfg" ] || { print_json_bool result 0; return; }
+	if grep -q 'api\.dae' "$cfg" 2>/dev/null; then
+		print_json_bool result 1
+		return
+	fi
+
+	tmp="${cfg}.tmp.$$"
+	{
+		echo "include {"
+		echo "	api.dae"
+		echo "}"
+		echo
+		cat "$cfg"
+	} > "$tmp" 2>/dev/null && mv "$tmp" "$cfg" && chmod 0600 "$cfg" || {
+		rm -f "$tmp"
+		print_json_bool result 0
+		return
+	}
+	/etc/init.d/"$NAME" restart >/dev/null 2>&1
+	print_json_bool result 1
+}
+
+# installPanel <url>: 后台下载并解压 doona 到 api_ui
+_panel_install() {
+	local url="$1" ui
+
+	case "$url" in
+		http://*|https://*) ;;
+		*) print_json_bool result 0; return ;;
+	esac
+	# 拒绝空白字符与引号，避免命令行注入
+	case "$url" in
+		*[[:space:]\'\"\`]*) print_json_bool result 0; return ;;
+	esac
+
+	config_load "$NAME"
+	config_get ui settings api_ui '/etc/joey/doona'
+
+	[ -x "$PANEL_SCRIPT" ] || { print_json_bool result 0; return; }
+
+	rm -f "$PANEL_STATUS"
+	/bin/sh "$PANEL_SCRIPT" "$ui" "$url" >/dev/null 2>&1 &
+	print_json_bool result 1
+}
+
+# getPanelInstallStatus: 下载脚本的进度（前端轮询）
+_panel_install_status() {
+	local status=""
+
+	[ -f "$PANEL_STATUS" ] && status="$(cat "$PANEL_STATUS" 2>/dev/null)"
+
+	json_init
+	json_add_string 'status' "${status:-IDLE}"
+	json_add_string 'log'    "$(tail -n 40 "$PANEL_LOG" 2>/dev/null)"
+	json_dump; json_cleanup
+}
+
+# ── RPC dispatcher ─────────────────────────────────────────────────────────────
+case "$1" in
+	list)
+		json_init
+		json_add_object "getInitStatus"
+			json_add_string 'name' "name"
+		json_close_object
+		json_add_object "getMem"
+			json_add_string 'name' "name"
+		json_close_object
+		json_add_object "setInitAction"
+			json_add_string 'name'   "name"
+			json_add_string 'action' "action"
+		json_close_object
+		json_add_object "clearLog"; json_close_object
+		json_add_object "getPanelInfo"; json_close_object
+		json_add_object "setPanelState"
+			json_add_string 'enabled' "enabled"
+		json_close_object
+		json_add_object "setPanelSecret"
+			json_add_string 'secret' "secret"
+		json_close_object
+		json_add_object "addPanelInclude"; json_close_object
+		json_add_object "installPanel"
+			json_add_string 'url' "url"
+		json_close_object
+		json_add_object "getPanelInstallStatus"; json_close_object
+		json_dump; json_cleanup
+		;;
+	call)
+		case "$2" in
+			getInitStatus)
+				read -r input; json_load "$input"
+				json_get_var name 'name'; json_cleanup
+				get_init_status "$name" ;;
+			getMem)
+				read -r input; json_load "$input"
+				json_get_var name 'name'; json_cleanup
+				get_mem "$name" ;;
+			setInitAction)
+				read -r input; json_load "$input"
+				json_get_var action 'action'; json_cleanup
+				set_init_action "$action" ;;
+			clearLog)
+				clear_log ;;
+			getPanelInfo)
+				_panel_info ;;
+			setPanelState)
+				read -r input; json_load "$input"
+				json_get_var enabled 'enabled'; json_cleanup
+				_panel_set_state "${enabled:-0}" ;;
+			setPanelSecret)
+				read -r input; json_load "$input"
+				json_get_var secret 'secret'; json_cleanup
+				_panel_set_secret "$secret" ;;
+			addPanelInclude)
+				_panel_add_include ;;
+			installPanel)
+				read -r input; json_load "$input"
+				json_get_var url 'url'; json_cleanup
+				_panel_install "$url" ;;
+			getPanelInstallStatus)
+				_panel_install_status ;;
+		esac ;;
+esac

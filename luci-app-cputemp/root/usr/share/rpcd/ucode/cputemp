@@ -1,0 +1,484 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: Apache-2.0
+// CPU 温度 + 频率：温度取 /sys/class/thermal，频率取 cpufreq（回退 /proc/cpuinfo）
+'use strict';
+
+import { glob, readfile, basename } from 'fs';
+
+function readTemp() {
+	const zones = glob('/sys/class/thermal/thermal_zone*') || [];
+	const list = [];
+	let best = null;
+	let best_rank = 99;
+
+	for (let i = 0; i < length(zones); i++) {
+		const type = trim(readfile(zones[i] + '/type') || '');
+		const raw  = trim(readfile(zones[i] + '/temp') || '');
+
+		if (raw == '' || raw == null)
+			continue;
+
+		const temp = +raw / 1000;
+
+		push(list, { zone: basename(zones[i]), type: type, temp: temp });
+
+		let rank;
+		if (type == 'x86_pkg_temp')
+			rank = 0;
+		else if (index(type, 'cpu') >= 0 || type == 'cpu-thermal' || index(type, 'soc') >= 0)
+			rank = 1;
+		else if (type == 'acpitz')
+			rank = 3;
+		else
+			rank = 2;
+
+		if (rank < best_rank) {
+			best_rank = rank;
+			best = { zone: basename(zones[i]), type: type, temp: temp };
+		}
+	}
+
+	return { best: best, zones: list };
+}
+
+function readFreq() {
+	const cpus = glob('/sys/devices/system/cpu/cpu[0-9]*') || [];
+	const cores = [];
+	let min = null, max = null, sum = 0;
+	let limit_min = null, limit_max = null;
+
+	for (let i = 0; i < length(cpus); i++) {
+		let khz = trim(readfile(cpus[i] + '/cpufreq/scaling_cur_freq') || '');
+
+		if (khz == '' || khz == null)
+			khz = trim(readfile(cpus[i] + '/cpufreq/cpuinfo_cur_freq') || '');
+
+		if (khz == '' || khz == null)
+			continue;
+
+		/* 硬件/配置的频率上下限，取第一个有 cpufreq 的核即可 */
+		if (limit_max == null) {
+			const lmin = +trim(readfile(cpus[i] + '/cpufreq/scaling_min_freq') || '') / 1000;
+			const lmax = +trim(readfile(cpus[i] + '/cpufreq/scaling_max_freq') || '') / 1000;
+
+			if (lmax > 0 && lmin > 0) {
+				limit_min = lmin;
+				limit_max = lmax;
+			}
+		}
+
+		const mhz = +khz / 1000;
+
+		push(cores, { cpu: basename(cpus[i]), mhz: mhz });
+		sum += mhz;
+
+		if (min == null || mhz < min) min = mhz;
+		if (max == null || mhz > max) max = mhz;
+	}
+
+	/* 没有 cpufreq 的机器（部分 ARM 老内核）：退回 /proc/cpuinfo 的 "cpu MHz" */
+	if (length(cores) == 0) {
+		const info = readfile('/proc/cpuinfo') || '';
+		let idx = 0;
+
+		for (let line in split(info, '\n')) {
+			line = trim(line);
+
+			if (index(line, 'cpu MHz') < 0)
+				continue;
+
+			const colon = index(line, ':');
+			if (colon < 0)
+				continue;
+
+			const mhz = +trim(substr(line, colon + 1));
+
+			if (mhz <= 0)
+				continue;
+
+			push(cores, { cpu: `cpu${idx++}`, mhz: mhz });
+			sum += mhz;
+
+			if (min == null || mhz < min) min = mhz;
+			if (max == null || mhz > max) max = mhz;
+		}
+	}
+
+	if (length(cores) == 0)
+		return null;
+
+	return {
+		min: min,
+		max: max,
+		avg: sum / length(cores),
+		limit: (limit_max != null) ? { min: limit_min, max: limit_max } : null,
+		cores: cores
+	};
+}
+
+/* ---- CPU 利用率 ------------------------------------------------------------
+ * 频率不等于负载：schedutil 空闲时全核钉在最低档，按"频率/上限"算出来的
+ * 39% 会让人误以为 CPU 忙了四成。这里算真实占用。
+ *
+ * 数据源按精度从高到低挑：
+ *  1) /sys/fs/cgroup/cpu.stat 的 usage_usec —— 微秒精度（cgroup v2）
+ *  2) /proc/stat 首行 jiffies —— 10ms 粒度，cgroup 不可用时的回退
+ *
+ * 为什么非要微秒：设备空闲时 5 秒窗口里忙的时间只有几十毫秒，10ms 的 jiffies
+ * 经常一个 tick 都采不到，算出来就是干净的 0.0%，看着像"抓不到数据"。
+ *
+ * rpcd 的 ucode 插件是常驻进程（同一进程内 add_object），模块级变量能跨调用
+ * 保留，所以"本次快照 - 上次快照"就是两次轮询之间的真实利用率。首次调用
+ * （含 rpcd reload 之后）退回自启动以来的平均值。
+ */
+function clampPct(pct) {
+	if (!(pct >= 0))          /* 同时挡掉 NaN */
+		return 0;
+
+	return (pct > 100) ? 100 : pct;
+}
+
+function cpuCount() {
+	return length(glob('/sys/devices/system/cpu/cpu[0-9]*') || []);
+}
+
+let lastCg = null;
+
+function readCgroupUsec() {
+	const st = readfile('/sys/fs/cgroup/cpu.stat');
+
+	if (!st)
+		return null;
+
+	const m = match(st, /usage_usec\s+(\d+)/);
+
+	return m ? +m[1] : null;
+}
+
+function readUptime() {
+	const u = readfile('/proc/uptime');
+
+	if (!u)
+		return null;
+
+	return +split(trim(u), ' ')[0];
+}
+
+function usageFromCgroup(ncpu) {
+	const usec = readCgroupUsec(), up = readUptime();
+
+	if (usec == null || up == null || ncpu < 1)
+		return null;
+
+	const prev = lastCg;
+	lastCg = { usec: usec, up: up };
+
+	let du, dt;
+
+	if (prev && up > prev.up && usec >= prev.usec) {
+		du = usec - prev.usec;
+		dt = (up - prev.up) * 1000000 * ncpu;
+	}
+	else {
+		/* 只有一次采样：用自启动以来的累计值兜底 */
+		du = usec;
+		dt = up * 1000000 * ncpu;
+	}
+
+	if (dt <= 0)
+		return null;
+
+	return clampPct(100 * du / dt);
+}
+
+let lastCpuStat = null;
+
+function readCpuStat() {
+	const st = readfile('/proc/stat');
+
+	if (!st)
+		return null;
+
+	const m = match(split(st, '\n')[0], /^cpu\s+(.+)$/);
+
+	if (!m)
+		return null;
+
+	const f = split(trim(m[1]), /\s+/);
+	let total = 0, idle = 0;
+
+	/* 0 user 1 nice 2 system 3 idle 4 iowait 5 irq 6 softirq 7 steal
+	 * 8/9 的 guest、guest_nice 已经计入 user/nice，别重复累加 */
+	for (let i = 0; i < length(f) && i < 8; i++) {
+		const v = +f[i] || 0;
+
+		total += v;
+
+		if (i == 3 || i == 4)
+			idle += v;
+	}
+
+	return (total > 0) ? { total: total, idle: idle } : null;
+}
+
+function usageFromProcStat() {
+	const now = readCpuStat();
+
+	if (!now)
+		return null;
+
+	const prev = lastCpuStat;
+	lastCpuStat = now;
+
+	const dt = now.total - (prev ? prev.total : 0);
+	const di = now.idle - (prev ? prev.idle : 0);
+
+	if (dt <= 0)
+		return null;
+
+	return clampPct(100 * (dt - di) / dt);
+}
+
+function readUsage(ncpu) {
+	const cg = usageFromCgroup(ncpu);
+
+	return (cg != null) ? cg : usageFromProcStat();
+}
+
+/* ---- 网卡温度 --------------------------------------------------------------
+ * 带温度传感器的网卡，内核会把 hwmon 挂在 /sys/class/net/<iface>/device/hwmon
+ * 下（i350 -> i350bb、ixgbe -> x550 等）。这里走 netdev 反查，而不是扫
+ * /sys/class/hwmon 猜名字：这条路径本身就证明了"该传感器属于哪张网卡"，
+ * 不用维护驱动白名单，也不会把主板/CPU 传感器误认成网卡。
+ *
+ * 一张卡有多路 temp 通道时取最高温；同一 hwmon 被多个口共用（i350 的
+ * function 0 挂了传感器、function 1 没有）时按 hwmon 目录去重，不重复出行。
+ * 没有传感器的设备（多数板载千兆口）返回空数组，前端据此整行隐藏。
+ */
+function readNetTemp() {
+	const inputs = glob('/sys/class/net/*/device/hwmon/hwmon*/temp*_input') || [];
+	const byHw = {};
+	const list = [];
+
+	for (let i = 0; i < length(inputs); i++) {
+		const path = inputs[i];
+		const parts = split(path, '/');
+
+		/* ['', 'sys', 'class', 'net', <iface>, 'device', 'hwmon', <hwmonN>, <tempN_input>] */
+		if (length(parts) < 9)
+			continue;
+
+		const raw = trim(readfile(path) || '');
+
+		if (raw == '')
+			continue;
+
+		const temp = +raw / 1000;
+
+		if (!(temp > 0))
+			continue;
+
+		const hwdir = replace(path, /\/temp[0-9]+_input$/, '');
+		const tbase = replace(basename(path), /_input$/, '');
+		let crit = +trim(readfile(hwdir + '/' + tbase + '_crit') || '');
+
+		/* 有的驱动只给 max 不给 crit，拿它当量程上限 */
+		if (!(crit > 0))
+			crit = +trim(readfile(hwdir + '/' + tbase + '_max') || '');
+
+		const entry = {
+			iface: parts[4],
+			name: trim(readfile(hwdir + '/name') || ''),
+			label: trim(readfile(hwdir + '/' + tbase + '_label') || ''),
+			temp: temp,
+			crit: (crit > 0) ? crit / 1000 : 0
+		};
+
+		const prev = byHw[hwdir];
+
+		if (prev) {
+			if (temp > prev.temp) {
+				prev.temp = entry.temp;
+				prev.label = entry.label;
+				prev.crit = entry.crit;
+			}
+
+			continue;
+		}
+
+		byHw[hwdir] = entry;
+		push(list, entry);
+	}
+
+	return list;
+}
+
+/* ---- WAN 上下行速率 --------------------------------------------------------
+ * 取默认路由所在接口（/proc/net/route 里 Destination/Mask 全 0 那条）的
+ * rx_bytes / tx_bytes，两次采样差 / 时间差 = 实时速率。PPPoE 拨号时这里是
+ * pppoe-wan，DHCP 时是 eth1，不用维护接口名白名单。
+ *
+ * 首次调用（含 rpcd 重启后）不猜速率：只记快照并返回 null，让前端那一行
+ * 暂时不渲染。用"自启动以来平均值"会给出一个跟当前完全不符的数字，比不
+ * 显示更糟。rpcd 的 ucode 是常驻进程，模块级变量跨调用保留，所以第二轮
+ * 轮询（5 秒后）就有真实速率。
+ */
+let lastNetIo = null;
+
+function readDefaultIface() {
+	const txt = readfile('/proc/net/route');
+
+	if (!txt)
+		return null;
+
+	const lines = split(txt, '\n');
+
+	for (let i = 1; i < length(lines); i++) {
+		const f = split(trim(lines[i]), /\s+/);
+
+		/* Iface Destination Gateway Flags RefCnt Use Metric Mask MTU ... */
+		if (length(f) < 8 || f[0] == '')
+			continue;
+
+		if (f[1] == '00000000' && f[7] == '00000000')
+			return f[0];
+	}
+
+	return null;
+}
+
+function speedOf(dev) {
+	const v = +trim(readfile('/sys/class/net/' + dev + '/speed') || '');
+
+	/* 接口 down 时内核返回 -1（EINVAL），当作未知 */
+	return (v > 0) ? v : 0;
+}
+
+/* PPPoE 会话表里承载会话的底层网口。
+ * /proc/net/pppoe 各内核版本列数不一样，实测两种：
+ *   Id       Address              Device          （3 列，Device 在第 3 列）
+ *   Session  PAddr    SAddr      Dev      PID    （5 列，Dev 在第 4 列）
+ * 所以不写死列号，先找表头行里 Dev/Device 所在列，再按该列取数据。
+ * 首行是 "This Version: x.y.z"，不含 Dev，会被跳过。 */
+function pppoeDevice() {
+	const tbl = readfile('/proc/net/pppoe');
+
+	if (!tbl)
+		return null;
+
+	const lines = split(tbl, '\n');
+	let col = -1;
+
+	for (let i = 0; i < length(lines); i++) {
+		const f = split(trim(lines[i]), /\s+/);
+
+		if (length(f) == 0 || f[0] == '')
+			continue;
+
+		if (col < 0) {
+			for (let j = 0; j < length(f); j++) {
+				if (f[j] == 'Dev' || f[j] == 'Device') {
+					col = j;
+					break;
+				}
+			}
+
+			continue;
+		}
+
+		if (length(f) <= col)
+			continue;
+
+		return f[col];
+	}
+
+	return null;
+}
+
+/* 网口链路速率（Mbit/s），前端拿它当进度条满格。
+ * 物理口直接读 /sys/class/net/<dev>/speed；pppoe-wan 这类 ppp 设备没有该
+ * 文件，从 /proc/net/pppoe 找到底层网口（VLAN 接口没 speed 时再剥掉 .N
+ * 试一次）。都拿不到返回 0，前端退回纯文本。 */
+function readLinkSpeed(iface) {
+	let s = speedOf(iface);
+
+	if (s > 0)
+		return s;
+
+	const dev = pppoeDevice();
+
+	if (!dev)
+		return 0;
+
+	s = speedOf(dev);
+
+	if (!(s > 0)) {
+		const dot = index(dev, '.');
+
+		if (dot > 0)
+			s = speedOf(substr(dev, 0, dot));
+	}
+
+	return (s > 0) ? s : 0;
+}
+
+function readNetIo() {
+	const iface = readDefaultIface();
+
+	if (!iface)
+		return null;
+
+	const rx = +trim(readfile('/sys/class/net/' + iface + '/statistics/rx_bytes') || '');
+	const tx = +trim(readfile('/sys/class/net/' + iface + '/statistics/tx_bytes') || '');
+	const up = readUptime();
+
+	if (!(rx >= 0) || !(tx >= 0) || up == null)
+		return null;
+
+	const speed = readLinkSpeed(iface);
+	const prev = lastNetIo;
+	lastNetIo = { iface: iface, rx: rx, tx: tx, up: up };
+
+	/* 没上一条快照、或换了接口、或时间没走：本轮只记录，不报速率 */
+	if (!prev || prev.iface != iface || !(up > prev.up))
+		return null;
+
+	const dt = up - prev.up;
+	let rx_bps = (rx - prev.rx) / dt;
+	let tx_bps = (tx - prev.tx) / dt;
+
+	/* 计数器回绕（ppp 重连会归零）时差值可能为负，钳到 0 */
+	if (!(rx_bps >= 0)) rx_bps = 0;
+	if (!(tx_bps >= 0)) tx_bps = 0;
+
+	return {
+		iface: iface,
+		speed_mbps: speed,
+		rx_bps: rx_bps,
+		tx_bps: tx_bps,
+		rx_total: rx,
+		tx_total: tx
+	};
+}
+
+const methods = {
+	info: {
+		args: {},
+		call: function() {
+			const t = readTemp();
+			const f = readFreq();
+			const ncpu = (f && f.cores) ? length(f.cores) : cpuCount();
+
+			return {
+				best: t.best,
+				zones: t.zones,
+				net: readNetTemp(),
+				net_io: readNetIo(),
+				freq: f,
+				usage: readUsage(ncpu)
+			};
+		}
+	}
+};
+
+return { cputemp: methods };

@@ -1,0 +1,23 @@
+{
+	"luci-app-deer": {
+		"description": "Grant UCI and ubus access to LuCI app Deer",
+		"read": {
+			"ubus": {
+				"luci.deer": [
+					"getInitStatus",
+					"getMem",
+					"getLog"
+				]
+			},
+			"uci": [ "deer" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.deer": [
+					"setInitAction",
+					"clearLog"
+				]
+			}
+		}
+	}
+}

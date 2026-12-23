@@ -1,0 +1,94 @@
+# Horse (honk) 默认配置
+# 参考: https://github.com/daeuniverse/honk
+# 完整文档: doc/configuration.zh.md
+
+global {
+    # WAN 接口自动侦测；LAN 接口根据实际情况修改
+    wan_interface: auto
+    lan_interface: br-lan
+
+    log_level: info
+    tproxy_port: 12345
+    dial_mode: domain
+    allow_insecure: false
+    auto_config_kernel_parameter: true
+
+    # 健康检查
+    # 列表每项单独加引号：honk v0.1.0 起把整个字符串用引号包住再逗号分割
+    # 的写法标记为 legacy（legacy-quoted-list），启动会刷 deprecation 警告
+    tcp_check_url: 'http://cp.cloudflare.com', '1.1.1.1', '2606:4700:4700::1111'
+    tcp_check_http_method: HEAD
+    udp_check_dns: 'dns.google.com:53', '8.8.8.8', '2001:4860:4860::8888'
+    check_interval: 30s
+    check_tolerance: 50ms
+
+    # 节点主机名解析（避免环路）
+    bootstrap_resolver: '1.1.1.1:53'
+}
+
+# DNS
+dns {
+    ipversion_prefer: 4
+    upstream {
+        alidns: 'udp://223.5.5.5:53'
+    }
+    routing {
+        request {
+            fallback: alidns
+        }
+    }
+}
+
+# 路由
+routing {
+    # 绕过 DHCP 广播，避免 eBPF 拦截导致新设备获取不到 IP
+    dport(67,68) -> direct(must)
+
+    # DNS 和系统服务直连
+    pname(dnsmasq) && l4proto(udp) && dport(53) -> direct(must)
+    pname(dnsmasq, odhcpd) -> direct(must)
+
+    # 私有地址直连
+    dip(geoip: private) -> direct(must)
+    dip(geoip: cn) -> direct
+
+    # 国内域名直连
+    domain(geosite: geolocation-cn) -> direct
+
+    # 兜底
+    fallback: direct
+}
+
+experimental {
+    clash_api {
+        external_controller: '127.0.0.1:9090'
+        external_ui: ''
+        secret: ''
+        default_mode: 'Rule'
+    }
+
+    # ── 内嵌 doona 面板（LuCI status 页的「面板」按钮打开的就是它）──
+    # full 变体的 honk-core 已把 doona 打包进二进制，把 ui 写成 'embedded'
+    # 就能用；v0.1.0-beta.4 起还可以写 'embedded-lite'（doona lite 预览版，
+    # 更轻）。两者都由 honk 自己在 /ui/ 提供；-native-api 变体没有 native-ui
+    # feature，启用内嵌会启动失败。
+    # 启用前必须把 secret 换成自己的 ≥16 字节随机串（config_write 要求非空
+    # 凭据；且含 secret 的源文件在面板里是只读的，想在线改配置就把这段放进
+    # 单独的 include 文件）。listen 要让 LAN 访问就用 0.0.0.0，默认端口 9527。
+    # native_api 的字段全部 startup-owned：改完只能 restart，SIGHUP 不生效。
+    #
+    # native_api 段（示例；启用时去掉下面每行的 '#'，并在段首尾补上花括号）
+    #     enabled: true
+    #     listen: '0.0.0.0:9527'
+    #     secret: 'CHANGE-ME-16-BYTES-OR-MORE'
+    #     ui: 'embedded'
+    #     config_write: true
+    # ── native_api 段结束 ──
+    # 注：注释里不要出现花括号——honk v0.1.0-beta.4 起会把「注释中的
+    # 花括号字符」标记为 legacy-comment-brace，并在启动时刷 deprecation 警告。
+
+    # 旧的 cache_file 段已删除：honk v0.1.0 起 path/cache_id/store_fakeip
+    # 全部失效（启动刷 3 条 legacy-cache-file 警告），状态统一存在
+    # <data_dir>/state/honk.db，data_dir 默认 /var/lib/honk（tmpfs，
+    # 重启重建 fakeip 映射，无损且省 flash）。
+}

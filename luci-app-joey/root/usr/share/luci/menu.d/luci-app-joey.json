@@ -1,0 +1,10 @@
+{
+	"admin/services/joey": {
+		"title": "Joey",
+		"order": 99,
+		"action": {
+			"type": "view",
+			"path": "joey/overview"
+		}
+	}
+}

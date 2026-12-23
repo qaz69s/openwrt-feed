@@ -1,0 +1,115 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG="/opt/kun/bin/kun"
+CONF="/opt/kun/config.yaml"
+LOG_DIR="/var/log/kun"
+APP_LOG="$LOG_DIR/app.log"
+CORE_LOG="$LOG_DIR/core.log"
+LOG_MAX_SIZE=2097152
+
+log_msg() {
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$1] $2" >> "$APP_LOG"
+}
+
+check_log_size() {
+	local log_file="$1"
+	if [ -f "$log_file" ]; then
+		local file_size=$(stat -c %s "$log_file" 2>/dev/null || echo 0)
+		if [ "$file_size" -gt "$LOG_MAX_SIZE" ]; then
+			# 保留最后的内容而不是完全删除
+			local keep_size=$((LOG_MAX_SIZE / 2))  # 保留50%空间
+			echo "[$(date '+%Y-%m-%d %H:%M:%S')] [Auto] Log file exceeds 2MB, truncating to last 1MB..." > "$log_file.tmp"
+			tail -c $keep_size "$log_file" 2>/dev/null >> "$log_file.tmp"
+			cat "$log_file.tmp" > "$log_file"
+			rm -f "$log_file.tmp"
+		fi
+	fi
+}
+
+prepare_files() {
+	mkdir -p "$LOG_DIR"
+	[ -f "$APP_LOG" ] || touch "$APP_LOG"
+	[ -f "$CORE_LOG" ] || touch "$CORE_LOG"
+	check_log_size "$APP_LOG"
+	check_log_size "$CORE_LOG"
+	
+	# Ensure runtime data directory exists
+	mkdir -p /var/mihomo
+}
+
+start_service() {
+	prepare_files
+
+	config_load 'kun'
+	local enabled
+	config_get_bool enabled "settings" "enabled" 0
+
+	if [ "$enabled" -eq 0 ]; then
+		log_msg "App" "Disabled."
+		return 0
+	fi
+
+	if [ ! -x "$PROG" ]; then
+		log_msg "App" "Binary not found: $PROG"
+		return 1
+	fi
+
+	if [ ! -f "$CONF" ]; then
+		log_msg "App" "Config not found: $CONF"
+		return 1
+	fi
+
+	log_msg "App" "Starting..."
+
+	procd_open_instance kun
+	procd_set_param command /bin/sh -c "$PROG -d /opt/kun -f $CONF >> $CORE_LOG 2>&1"
+	procd_set_param respawn
+	procd_close_instance
+
+	procd_open_instance kun-monitor
+	procd_set_param command /bin/sh -c "
+APP_LOG='$APP_LOG'
+CORE_LOG='$CORE_LOG'
+LOG_MAX_SIZE=$LOG_MAX_SIZE
+
+while true; do
+	sleep 3600
+	# Truncate instead of clearing - keep last 50% of logs
+	for log_file in \"\$APP_LOG\" \"\$CORE_LOG\"; do
+		if [ -f \"\$log_file\" ]; then
+			size=\$(stat -c %s \"\$log_file\" 2>/dev/null || echo 0)
+			if [ \"\$size\" -gt \"\$LOG_MAX_SIZE\" ]; then
+				keep_size=\$((LOG_MAX_SIZE / 2))
+				tail -c \$keep_size \"\$log_file\" > \"\$log_file.tmp\"
+				cat \"\$log_file.tmp\" > \"\$log_file\"
+				rm -f \"\$log_file.tmp\"
+				echo \"[\$(date '+%Y-%m-%d %H:%M:%S')] [Auto] Log truncated (kept last 1MB)\" >> \"\$log_file\"
+			fi
+		fi
+	done
+done
+"
+	procd_close_instance
+
+	log_msg "App" "Started."
+}
+
+stop_service() {
+	prepare_files
+	log_msg "App" "Stopped."
+}
+
+service_triggers() {
+	procd_add_reload_trigger "kun"
+}
+
+reload_service() {
+	prepare_files
+	log_msg "App" "Reloading..."
+	stop
+	start
+}

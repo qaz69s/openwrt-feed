@@ -1,0 +1,31 @@
+{
+	"luci-app-kun": {
+		"description": "Grant access to Kun procedures",
+		"read": {
+			"uci": [ "kun" ],
+			"ubus": {
+				"rc": [ "*" ],
+				"service": [ "list" ]
+			},
+			"file": {
+				"/opt/kun/config.yaml": [ "read" ],
+				"/etc/config/kun": [ "read" ],
+				"/var/log/kun/app.log": [ "read" ],
+				"/var/log/kun/core.log": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "kun" ],
+			"file": {
+				"/opt/kun/config.yaml": [ "write" ],
+				"/etc/config/kun": [ "write" ],
+				"/var/log/kun/app.log": [ "write" ],
+				"/var/log/kun/core.log": [ "write" ]
+			},
+			"ubus": {
+				"rc": [ "*" ],
+				"service": [ "set_data" ]
+			}
+		}
+	}
+}

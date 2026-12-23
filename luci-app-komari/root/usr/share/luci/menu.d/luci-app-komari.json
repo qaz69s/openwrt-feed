@@ -1,0 +1,14 @@
+{
+    "admin/services/komari": {
+        "title": "Komari",
+        "order": 90,
+        "action": {
+            "type": "view",
+            "path": "komari/config"
+        },
+        "depends": {
+            "acl": [ "luci-app-komari" ],
+            "uci": { "komari": true }
+        }
+    }
+}

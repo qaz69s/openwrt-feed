@@ -1,0 +1,20 @@
+{
+	"luci-app-zerotier": {
+		"description": "Grant access to ZeroTier configuration",
+		"read": {
+			"file": {
+				"/sbin/ifconfig": [ "exec" ]
+			},
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "zerotier" ]
+		},
+		"write": {
+			"ubus": {
+				"rc": [ "init" ]
+			},
+			"uci": [ "zerotier" ]
+		}
+	}
+}

@@ -1,0 +1,10 @@
+{
+	"admin/services/sun": {
+		"title": "Sun",
+		"order": 99,
+		"action": {
+			"type": "view",
+			"path": "sun/overview"
+		}
+	}
+}

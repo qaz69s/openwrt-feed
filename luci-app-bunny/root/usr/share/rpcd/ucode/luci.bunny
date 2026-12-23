@@ -1,0 +1,134 @@
+#!/usr/bin/ucode
+
+'use strict';
+
+import { access, popen, readfile, writefile } from 'fs';
+import { get_paths, merge_exists, get_users, get_groups, get_cgroups } from '/etc/bunny/ucode/include.uc';
+
+const methods = {
+	get_paths: {
+		call: function() {
+			return get_paths();
+		}
+	},
+	version: {
+		call: function() {
+			let app = '';
+			if (system('command -v opkg') == 0) {
+				let p = popen(`opkg list-installed luci-app-bunny | cut -d ' ' -f 3`);
+				if (p) { app = trim(p.read('all')); p.close(); }
+			} else if (system('command -v apk') == 0) {
+				let p = popen(`apk list -I luci-app-bunny | cut -d ' ' -f 1 | cut -d '-' -f 4`);
+				if (p) { app = trim(p.read('all')); p.close(); }
+			}
+			let core = '';
+			let p = popen('/usr/bin/sing-box version 2>/dev/null | grep -v ^go: | grep -v ^$ | grep -v ^sing-box | grep -v ^Environment | grep -v ^Tags | grep -v ^Revision | grep -v ^CGO | tail -1');
+			if (p) { core = trim(p.read('all')); p.close(); }
+			return { app: app, core: core };
+		}
+	},
+	profile: {
+		args: { defaults: {} },
+		call: function(req) {
+			const paths = get_paths();
+			const defaults = req.args?.defaults ?? {};
+			const profile = json(readfile(paths.run_profile_path));
+			return merge_exists(defaults, profile);
+		}
+	},
+	update_subscription: {
+		args: { section_id: 'section_id' },
+		call: function(req) {
+			let success = false;
+			const section_id = req.args?.section_id;
+			if (section_id) {
+				success = system(['service', 'bunny', 'update_subscription', section_id]) == 0;
+			}
+			return { success: success };
+		}
+	},
+	api: {
+		args: { method: 'method', path: 'path', query: 'query', body: 'body' },
+		call: function(req) {
+			let result = {};
+
+			const method = req.args?.method;
+			const path = req.args?.path;
+			const query = req.args?.query;
+			const body = req.args?.body;
+
+			const paths = get_paths();
+			const profile = json(readfile(paths.run_profile_path));
+			const api_listen = profile['experimental']['clash_api']['external_controller'];
+			const api_secret = profile['experimental']['clash_api']['secret'];
+
+			if (!api_listen) {
+				return result;
+			}
+
+			const url = api_listen + path;
+
+			const process = popen(`curl --request '${method}' --oauth2-bearer '${api_secret}' --url-query '${query}' --data '${body}' '${url}'`);
+			if (process) {
+				result = json(process);
+				process.close();
+			}
+
+			return result;
+		}
+	},
+	get_identifiers: {
+		call: function() {
+			const users = filter(get_users(), (x) => x != '');
+			const groups = filter(get_groups(), (x) => x != '');
+			const cgroups = filter(get_cgroups(), (x) => x != '' && index(x, 'services/bunny') < 0);
+			return { users: users, groups: groups, cgroups: cgroups };
+		}
+	},
+	debug: {
+		call: function() {
+			const paths = get_paths();
+			const success = system(`${paths.debug_sh} > ${paths.debug_log_path}`) == 0;
+			return { success: success };
+		}
+	},
+	getFileContent: {
+		args: { path: 'path' },
+		call: function(req) {
+			let p = req.args?.path;
+			if (!p || !access(p, 'r')) return { content: '' };
+			return { content: readfile(p) || '' };
+		}
+	},
+	writeFileContent: {
+		args: { path: 'path', content: 'content' },
+		call: function(req) {
+			let p = req.args?.path;
+			let c = req.args?.content;
+			if (!p || c == null) return { success: false };
+			writefile(p, c);
+			return { success: true };
+		}
+	},
+	getAllLogs: {
+		call: function() {
+			let paths = get_paths();
+			return {
+				app: access(paths.app_log_path, 'r') ? (readfile(paths.app_log_path) || '') : '',
+				core: access(paths.core_log_path, 'r') ? (readfile(paths.core_log_path) || '') : '',
+				debug: access(paths.debug_log_path, 'r') ? (readfile(paths.debug_log_path) || '') : ''
+			};
+		}
+	},
+	clearAllLogs: {
+		call: function() {
+			let paths = get_paths();
+			if (access(paths.app_log_path, 'r')) writefile(paths.app_log_path, '');
+			if (access(paths.core_log_path, 'r')) writefile(paths.core_log_path, '');
+			if (access(paths.debug_log_path, 'r')) writefile(paths.debug_log_path, '');
+			return { success: true };
+		}
+	}
+};
+
+return { 'luci.bunny': methods };

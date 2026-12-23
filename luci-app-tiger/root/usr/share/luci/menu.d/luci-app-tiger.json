@@ -1,0 +1,21 @@
+{
+    "admin/services/tiger": {
+        "title": "Tiger",
+        "action": { "type": "firstchild" },
+        "depends": {
+            "acl": ["luci-app-tiger"],
+            "fs": { "/etc/init.d/tiger": "executable" },
+            "uci": { "tiger": true }
+        }
+    },
+    "admin/services/tiger/config": {
+        "title": "配置",
+        "order": 20,
+        "action": { "type": "view", "path": "tiger/config" }
+    },
+    "admin/services/tiger/logs": {
+        "title": "日志",
+        "order": 30,
+        "action": { "type": "view", "path": "tiger/logs" }
+    }
+}

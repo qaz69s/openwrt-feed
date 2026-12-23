@@ -1,0 +1,22 @@
+{
+    "luci-app-tiger": {
+        "description": "Grant LuCI access to Tiger TUIC Server",
+        "read": {
+            "file": {
+                "/etc/init.d/tiger": ["exec"],
+                "/usr/bin/tuic-server": ["read"]
+            },
+            "ubus": {
+                "service": ["list"],
+                "luci.tiger": ["getStatus", "getLog", "clearLog", "start", "stop", "restart"]
+            },
+            "uci": ["tiger"]
+        },
+        "write": {
+            "ubus": {
+                "luci.tiger": ["start", "stop", "restart"]
+            },
+            "uci": ["tiger"]
+        }
+    }
+}

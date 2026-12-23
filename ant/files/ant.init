@@ -1,0 +1,143 @@
+#!/bin/sh /etc/rc.common
+# Ant — AnyTLS 服务端 procd 启动脚本
+
+START=90
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/Ant
+LOG=/tmp/ant.log
+
+# 单引号安全包裹：UCI 值被手工改坏也不会把命令行拆散
+_sq() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# 确保 rpcd 有 luci-app-ant 的 ACL（每次启动都检查，防止恢复备份后丢失）
+ensure_rpcd_acl() {
+	local acl_name="luci-app-ant"
+	local acl_file="/usr/share/rpcd/acl.d/${acl_name}.json"
+	[ -f "$acl_file" ] || return 0
+
+	uci -q get rpcd.@rpcd[0].acl | grep -q "$acl_name" && return 0
+
+	local acl
+	acl=$(uci -q get rpcd.@rpcd[0].acl || "")
+	uci set rpcd.@rpcd[0].acl="${acl} ${acl_name}"
+	uci commit rpcd
+	/etc/init.d/rpcd reload 2>/dev/null || true
+}
+
+add_firewall_rule() {
+	local manage_firewall port
+	config_get_bool manage_firewall server manage_firewall 0
+	[ "$manage_firewall" -eq 1 ] || return 0
+	config_get port server port 8443
+
+	local name="ant-${port}"
+
+	# 避免重复添加
+	uci show firewall | grep -q "name='${name}'" && return 0
+
+	uci batch >/dev/null <<-EOF
+		add firewall rule
+		set firewall.@rule[-1].name='${name}'
+		set firewall.@rule[-1].src='wan'
+		set firewall.@rule[-1].dest_port='${port}'
+		add_list firewall.@rule[-1].proto='tcp'
+		set firewall.@rule[-1].target='ACCEPT'
+		commit firewall
+	EOF
+	/etc/init.d/firewall reload
+}
+
+remove_firewall_rule() {
+	# 删除所有以 ant- 开头的规则，避免改端口后旧规则残留
+	local section changed=0
+	for section in $(uci show firewall | grep "name='ant-" | cut -d. -f2); do
+		uci delete "firewall.${section}"
+		changed=1
+	done
+	[ "$changed" -eq 1 ] || return 0
+	uci commit firewall
+	/etc/init.d/firewall reload
+}
+
+boot() {
+	ensure_rpcd_acl
+	start
+}
+
+start_service() {
+	local enabled
+	config_load ant
+	config_get_bool enabled server enabled 0
+
+	[ "$enabled" -eq 1 ] || return 0
+
+	local listen port password sni cert key padding_scheme log_level
+
+	config_get listen          server listen          "::"
+	config_get port            server port            "8443"
+	config_get password        server password        ""
+	config_get sni             server sni             ""
+	config_get cert            server cert            ""
+	config_get key             server key             ""
+	config_get padding_scheme  server padding_scheme  ""
+	config_get log_level       server log_level       "info"
+
+	[ -n "$password" ] || {
+		logger -t ant "密码未配置，跳过启动"
+		return 1
+	}
+	if [ -n "$cert" ] || [ -n "$key" ]; then
+		[ -n "$cert" ] && [ -n "$key" ] || {
+			logger -t ant "证书与私钥必须成对配置，跳过启动"
+			return 1
+		}
+	fi
+
+	# 日志截断：超过 1MB 则清空（/tmp 重启即清）
+	[ -f "$LOG" ] && [ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && : > "$LOG"
+
+	add_firewall_rule
+	ensure_rpcd_acl
+
+	# 监听地址规整：IPv6 必须写成 [addr]:port，裸写会解析失败（::13243 无效）。
+	# 允许配置里带方括号，先剥掉再按需补回；'::' 在 bindv6only=0（OpenWrt 默认）下即双栈。
+	local lisn laddr
+	lisn=$(printf '%s' "$listen" | sed 's/^\[//; s/\]$//')
+	[ -n "$lisn" ] || lisn="::"
+	case "$lisn" in
+		*:*) laddr="[$lisn]:${port}" ;;
+		*)   laddr="${lisn}:${port}" ;;
+	esac
+
+	local cmd="$PROG -l $(_sq "$laddr") -p $(_sq "$password")"
+	[ -n "$padding_scheme" ] && cmd="$cmd -padding-scheme $(_sq "$padding_scheme")"
+	[ -n "$cert" ] && cmd="$cmd -cert $(_sq "$cert") -key $(_sq "$key")"
+
+	procd_open_instance
+	procd_set_param command /bin/sh
+	procd_append_param command -c
+	procd_append_param command "exec $cmd >> $LOG 2>&1"
+	# 日志时间戳默认 UTC；把设备当前偏移（date +%z，含夏令时）传进去，日志即与系统时间一致
+	procd_set_param env LOG_LEVEL="$log_level" LOG_TZ_OFFSET="$(date +%z 2>/dev/null)"
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+}
+
+stop_service() {
+	config_load ant
+	remove_firewall_rule
+	logger -t ant "已停止"
+}
+
+service_triggers() {
+	procd_add_reload_trigger ant
+}
+
+reload_service() {
+	stop
+	start
+}

@@ -1,0 +1,146 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+USE_PROCD=1
+
+START=99
+STOP=10
+
+readonly NAME="sun"
+readonly PROG="/usr/bin/sun"
+readonly LOG="/var/log/sun.log"
+readonly HOME_DIR="/etc/sun"
+readonly CONF="/etc/sun/config.json"
+readonly UI_DIR="/etc/sun/dashboard"
+
+EXTRA_COMMANDS="hot_reload"
+EXTRA_HELP="        hot_reload   Hot-reload $NAME config (SIGHUP, sing-box in-process reload)"
+
+# Ensure log directory exists (/var is tmpfs on OpenWrt)
+_ensure_logdir() {
+	mkdir -p "$(dirname "$LOG")"
+}
+
+# 面板目录：不随包内置。目录为空时 sing-box 启动会立刻从默认 URL 自动下载
+# 官方面板（sing-box-dashboard）并解压到这里（services.api 的 dashboard: true）。
+_ensure_ui() {
+	mkdir -p "$HOME_DIR" "$UI_DIR"
+}
+
+# 日志轮转：启动时若日志超过 logfile_maxsize(MB)，滚动为 .1/.2/...，
+# 最多保留 logfile_maxbackups 份。/var/log 是 tmpfs，重启即清空。
+_rotate_log() {
+	config_load "$NAME"
+	local size_mb backups bytes cur i
+	config_get size_mb  "settings" "logfile_maxsize"    "1"
+	config_get backups "settings" "logfile_maxbackups" "1"
+
+	[ -f "$LOG" ] || return 0
+	bytes=$((size_mb * 1024 * 1024))
+	cur=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+	[ "$cur" -lt "$bytes" ] && return 0
+
+	i=$((backups - 1))
+	while [ "$i" -ge 1 ]; do
+		[ -f "${LOG}.$i" ] && mv -f "${LOG}.$i" "${LOG}.$((i+1))" 2>/dev/null
+		i=$((i - 1))
+	done
+	mv -f "$LOG" "${LOG}.1" 2>/dev/null
+	: > "$LOG"
+	echo "[sun] log rotated (${cur} bytes > ${bytes} bytes, backups=$backups)" >> "$LOG"
+}
+
+# Find sun PID (binary is installed as /usr/bin/sun)
+_get_pid() {
+	pidof sun 2>/dev/null | awk '{print $1}'
+}
+
+start_service() {
+	_ensure_logdir
+	_ensure_ui
+	_rotate_log
+	config_load "$NAME"
+
+	# NOTE: do NOT check the 'enabled' UCI option here.
+	# Whether the service starts on boot is controlled by the rc.d symlink
+	# (via /etc/init.d/sun enable|disable). Checking UCI enabled here would
+	# silently block the LuCI "Start" button, because setInitAction('start')
+	# calls this function directly without first toggling the UCI flag.
+
+	local config_file
+	config_get config_file "settings" "config_file" "$CONF"
+
+	if [ ! -f "$config_file" ]; then
+		echo "[sun] ERROR: configuration file not found: $config_file" >> "$LOG"
+		return 1
+	fi
+
+	chmod 0600 "$config_file"
+
+	# sing-box 启动时自行校验配置，非法即退出，由 procd respawn 处理。
+
+	procd_open_instance "$NAME"
+		# exec 替换 shell，procd 直接跟踪 sun 的 PID。
+		# -D 指定运行目录（cache.db 与 dashboard 相对路径的基准）；
+		# --disable-color 关闭 ANSI 颜色，日志可被 LuCI 干净解析。
+		procd_set_param command /bin/sh
+		procd_append_param command -c "exec $PROG -D '$HOME_DIR' run -c '$config_file' --disable-color >> '$LOG' 2>&1"
+
+		# 配置文件变更时由 procd 直接发 HUP（sing-box 支持进程内热重载）
+		procd_set_param file "$config_file"
+		procd_set_param reload_signal HUP
+		procd_set_param limits core="unlimited"
+		procd_set_param limits nofile="1000000 1000000"
+		procd_set_param pidfile /var/run/sun.pid
+		procd_set_param respawn
+		procd_set_param stderr 1
+	procd_close_instance
+
+	echo "[sun] Service started." >> "$LOG"
+}
+
+reload_service() {
+	_ensure_logdir
+
+	# Use rc.d symlink to check enabled status, not UCI enabled option.
+	if ! /etc/init.d/sun enabled 2>/dev/null; then
+		stop
+		return 0
+	fi
+
+	if /etc/init.d/sun running 2>/dev/null; then
+		return 0
+	fi
+
+	start
+}
+
+stop_service() {
+	_ensure_logdir
+	echo "[sun] Service stopping." >> "$LOG"
+}
+
+service_triggers() {
+	procd_add_reload_trigger "$NAME"
+}
+
+# sing-box 支持 SIGHUP 进程内热重载（cmd_run.go: check() -> close() -> readConfigAndMerge()）。
+# 配置非法时 sing-box 只记录错误并保持旧配置运行；这里先本地 check 一遍，
+# 失败就不发信号，避免 LuCI 误报“已保存并重载”。
+hot_reload() {
+	_ensure_logdir
+	local pid
+	pid="$(_get_pid)"
+	if [ -z "$pid" ]; then
+		echo "[sun] hot_reload: service not running, starting." >> "$LOG"
+		start
+		return $?
+	fi
+	if "$PROG" -D "$HOME_DIR" check -c "$CONF" >> "$LOG" 2>&1; then
+		echo "[sun] hot_reload: config OK, sending SIGHUP." >> "$LOG"
+		kill -HUP "$pid"
+	else
+		echo "[sun] hot_reload: config check FAILED, keep running old config." >> "$LOG"
+		return 1
+	fi
+}

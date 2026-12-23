@@ -1,0 +1,15 @@
+#!/bin/sh
+# 旧配置 listen=0.0.0.0 只监听 IPv4；迁移为 '::' 走双栈（OpenWrt 默认 bindv6only=0）。
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+[ -f /etc/config/ant ] || exit 0
+
+cur=$(uci -q get ant.server.listen)
+case "$cur" in
+	0.0.0.0|'')
+		uci -q set ant.server.listen='::'
+		uci -q commit ant
+		logger -t ant "监听地址 '$cur' 已迁移为 '::'（IPv4+IPv6 双栈）"
+		[ -x /etc/init.d/ant ] && /etc/init.d/ant enabled && /etc/init.d/ant restart >/dev/null 2>&1
+		;;
+esac
+exit 0

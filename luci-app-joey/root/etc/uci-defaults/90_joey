@@ -1,0 +1,36 @@
+#!/bin/sh
+# uci-defaults: first-install initialisation for luci-app-joey.
+# The joey kernel package already owns /etc/init.d/joey, /etc/config/joey
+# and /usr/bin/dae; this script only wires up permissions.
+
+# Fix rpcd helper permissions (package installer may not set +x on some builds)
+chmod +x /usr/libexec/rpcd/luci.joey
+
+# Protect dae config
+chmod 0600 /etc/joey/config.dae 2>/dev/null || true
+
+# Panel include target must exist before the first `dae validate`
+# (an empty file is valid; the init script fills it from UCI on start).
+[ -f /etc/joey/api.dae ] || : > /etc/joey/api.dae 2>/dev/null
+chmod 0600 /etc/joey/api.dae 2>/dev/null || true
+
+# Restart rpcd so the new ACL / helper are picked up immediately
+/etc/init.d/rpcd restart
+
+# 出厂默认：不预设开机自启（不创建 /etc/rc.d/S99joey）、不启动服务。
+# 「开机自启」与「启动」都由用户在 LuCI 里自行操作。
+#
+# ⚠️ 光"不调用 enable/disable"是不够的：OpenWrt 的 default_postinst 在**全新安装**
+# 时会对本包 filelist 里所有 /etc/init.d/* 逐个执行 enable + start
+# （源码 package/base-files/files/lib/functions.sh，无 PKG_UPGRADE 判断的那段），
+# 所以装上就会自启 + 立刻跑起来。这里在全新安装时反过来关掉它。
+# 升级/重装时 PKG_UPGRADE=1（post-upgrade 里 export），跳过 → 保留用户的选择。
+#
+# 前提：本脚本（luci-app-joey）在守护进程包之后安装（apk 按依赖顺序装，
+# 实测 "(1/2) Installing joey (2/2) Installing luci-app-joey"）。
+if [ -z "$PKG_UPGRADE" ]; then
+	/etc/init.d/joey stop    2>/dev/null || true
+	/etc/init.d/joey disable 2>/dev/null || true
+fi
+
+return 0

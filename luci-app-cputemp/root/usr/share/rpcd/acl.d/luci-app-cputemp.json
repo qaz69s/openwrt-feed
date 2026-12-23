@@ -1,0 +1,10 @@
+{
+	"luci-app-cputemp": {
+		"description": "Grant access to CPU and network interface temperature information",
+		"read": {
+			"ubus": {
+				"cputemp": [ "info" ]
+			}
+		}
+	}
+}

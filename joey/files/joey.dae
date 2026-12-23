@@ -1,0 +1,9 @@
+include {
+	api.dae
+}
+
+global {}
+routing {
+	# 绕过 DHCP 广播，避免 eBPF 拦截导致新设备获取不到 IP
+	dport(67,68) -> must_direct
+}

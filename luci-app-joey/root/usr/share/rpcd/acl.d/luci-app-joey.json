@@ -1,0 +1,43 @@
+{
+	"luci-app-joey": {
+		"description": "Grant UCI access to LuCI app Joey",
+		"read": {
+			"ubus": {
+				"luci.joey": [
+					"getInitStatus",
+					"getMem",
+					"getPanelInfo",
+					"getPanelInstallStatus"
+				]
+			},
+			"file": {
+				"/etc/joey/config.dae": [ "read" ],
+				"/var/log/joey.log":    [ "read" ],
+				"/usr/bin/curl":        [ "exec" ]
+			},
+			"uci": [ "joey" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.joey": [
+					"setInitAction",
+					"clearLog",
+					"setPanelState",
+					"setPanelSecret",
+					"addPanelInclude",
+					"installPanel"
+				],
+				"uci": [
+					"get",
+					"set",
+					"commit"
+				]
+			},
+			"file": {
+				"/etc/joey/config.dae": [ "write" ],
+				"/var/log/joey.log":    [ "write" ]
+			},
+			"uci": [ "joey" ]
+		}
+	}
+}

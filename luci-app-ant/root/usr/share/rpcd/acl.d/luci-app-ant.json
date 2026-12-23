@@ -1,0 +1,22 @@
+{
+    "luci-app-ant": {
+        "description": "Grant LuCI access to Ant (AnyTLS client)",
+        "read": {
+            "file": {
+                "/etc/init.d/ant": ["exec"],
+                "/usr/bin/Ant": ["read"]
+            },
+            "ubus": {
+                "service": ["list"],
+                "luci.ant": ["getStatus", "getLog", "clearLog", "start", "stop", "restart"]
+            },
+            "uci": ["ant"]
+        },
+        "write": {
+            "ubus": {
+                "luci.ant": ["start", "stop", "restart"]
+            },
+            "uci": ["ant"]
+        }
+    }
+}

@@ -1,0 +1,115 @@
+#!/bin/sh
+# luci.ant — rpcd RPC handler (sheep style)
+
+readonly NAME="ant"
+. /usr/share/libubox/jshn.sh
+
+getStatus() {
+	local running=0 pid="" uptime="" version="" wan_ip=""
+	pid=$(pgrep -f "/usr/bin/Ant" 2>/dev/null | head -1)
+	[ -n "$pid" ] && running=1
+	if [ -n "$pid" ]; then
+		local start_time now hz elapsed d h m
+		start_time=$(awk '{print $22}' /proc/"$pid"/stat 2>/dev/null)
+		now=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
+		if [ -n "$start_time" ] && [ -n "$now" ]; then
+			hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+			elapsed=$(( now - start_time / hz ))
+			[ "$elapsed" -lt 0 ] && elapsed=0
+			d=$(( elapsed / 86400 ))
+			h=$(( (elapsed % 86400) / 3600 ))
+			m=$(( (elapsed % 3600) / 60 ))
+			if [ "$d" -gt 0 ]; then
+				uptime="${d}d ${h}h ${m}m"
+			elif [ "$h" -gt 0 ]; then
+				uptime="${h}h ${m}m"
+			else
+				uptime="${m}m"
+			fi
+		fi
+	fi
+	version=$(cat /usr/share/ant/version 2>/dev/null)
+	[ -n "$version" ] || version=$(/usr/bin/Ant --version 2>/dev/null | awk 'NR==1{print $2}')
+
+	# 分享链接用的 WAN IPv4：先问 ubus 的 wan 接口，再退回默认路由的源地址
+	wan_ip=$(ubus call network.interface.wan status 2>/dev/null \
+		| jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+	[ -n "$wan_ip" ] || wan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null \
+		| sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+
+	json_init
+	json_add_boolean "running" "$running"
+	json_add_int    "pid"     "${pid:-0}"
+	json_add_string "uptime"  "$uptime"
+	json_add_string "version" "$version"
+	json_add_string "wan_ip"  "$wan_ip"
+	json_dump
+	json_cleanup
+}
+
+getLog() {
+	local output
+	output=$(tail -c 65536 /tmp/ant.log 2>/dev/null | tr '\n' '\x1E')
+	json_init
+	json_add_string "log" "$output"
+	# 二进制日志时间戳是 UTC（RFC3339 带 Z）；带上设备当前 UTC 偏移让前端换算成本地时间
+	json_add_string "tz"  "$(date +%z 2>/dev/null)"
+	json_dump
+	json_cleanup
+}
+
+clearLog() {
+	> /tmp/ant.log 2>/dev/null
+	json_init
+	json_add_boolean "result" 1
+	json_dump
+	json_cleanup
+}
+
+start() {
+	/etc/init.d/ant start >/dev/null 2>&1
+	json_init
+	json_add_boolean "result" 1
+	json_dump
+	json_cleanup
+}
+
+stop() {
+	/etc/init.d/ant stop >/dev/null 2>&1
+	json_init
+	json_add_boolean "result" 1
+	json_dump
+	json_cleanup
+}
+
+restart() {
+	/etc/init.d/ant restart >/dev/null 2>&1
+	json_init
+	json_add_boolean "result" 1
+	json_dump
+	json_cleanup
+}
+
+case "$1" in
+	list)
+		json_init
+		json_add_object "getStatus"; json_close_object
+		json_add_object "getLog";    json_close_object
+		json_add_object "clearLog";  json_close_object
+		json_add_object "start";     json_close_object
+		json_add_object "stop";      json_close_object
+		json_add_object "restart";   json_close_object
+		json_dump
+		json_cleanup
+		;;
+	call)
+		case "$2" in
+			getStatus) getStatus ;;
+			getLog)    getLog    ;;
+			clearLog)  clearLog  ;;
+			start)     start     ;;
+			stop)      stop      ;;
+			restart)   restart   ;;
+		esac
+		;;
+esac

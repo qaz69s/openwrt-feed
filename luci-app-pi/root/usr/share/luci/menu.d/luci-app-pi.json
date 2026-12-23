@@ -1,0 +1,33 @@
+{
+	"admin/services/pi": {
+		"title": "Pi",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		}
+	},
+	"admin/services/pi/settings": {
+		"title": "Settings",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "pi/settings"
+		}
+	},
+	"admin/services/pi/config": {
+		"title": "Configuration",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "pi/config"
+		}
+	},
+	"admin/services/pi/logs": {
+		"title": "Logs",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "pi/logs"
+		}
+	}
+}

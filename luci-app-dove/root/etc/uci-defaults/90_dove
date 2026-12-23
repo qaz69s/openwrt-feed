@@ -1,0 +1,45 @@
+#!/bin/sh
+# uci-defaults: first-install initialisation for luci-app-dove.
+# The dove kernel package already owns /etc/init.d/dove, /etc/config/dove
+# and /usr/bin/dove; this script only wires up permissions.
+
+# Fix rpcd helper permissions (package installer may not set +x on some builds)
+chmod +x /usr/libexec/rpcd/luci.dove
+
+# Dove 配置目录与日志（配置里可能有节点密码，0600）
+mkdir -p /etc/dove /var/log
+chmod 0700 /etc/dove 2>/dev/null || true
+chmod 0600 /etc/dove/config.dae 2>/dev/null || true
+touch /var/log/dove.log 2>/dev/null || true
+
+# geodata：core 的 geodata 目录 = 配置文件所在目录（/etc/dove）。
+# /etc/dove -> /usr/share/v2ray 必须用绝对目标：写成 ../v2ray/... 会解析成
+# /etc/v2ray/...（悬空软链）。-e 判断能自动纠正旧版错链。
+[ -e /etc/dove/geoip.dat ]   || ln -sf /usr/share/v2ray/geoip.dat   /etc/dove/geoip.dat   2>/dev/null || true
+[ -e /etc/dove/geosite.dat ] || ln -sf /usr/share/v2ray/geosite.dat /etc/dove/geosite.dat 2>/dev/null || true
+# 解析器真正会找的兜底目录（实测：/etc/dove, /etc/daed, /usr/local/share/daed,
+# /usr/share/daed, /.local/share/daed）—— /usr/share/dae 不在列表里
+mkdir -p /usr/share/daed
+[ -e /usr/share/daed/geoip.dat ]   || ln -sf ../v2ray/geoip.dat   /usr/share/daed/geoip.dat   2>/dev/null || true
+[ -e /usr/share/daed/geosite.dat ] || ln -sf ../v2ray/geosite.dat /usr/share/daed/geosite.dat 2>/dev/null || true
+
+# Restart rpcd so the new ACL / helper are picked up immediately
+/etc/init.d/rpcd restart
+
+# 出厂默认：不预设开机自启（不创建 /etc/rc.d/S99dove）、不启动服务。
+# 「开机自启」与「启动」都由用户在 LuCI 里自行操作。
+#
+# ⚠️ 光"不调用 enable/disable"是不够的：OpenWrt 的 default_postinst 在**全新安装**
+# 时会对本包 filelist 里所有 /etc/init.d/* 逐个执行 enable + start
+# （源码 package/base-files/files/lib/functions.sh，无 PKG_UPGRADE 判断的那段），
+# 所以装上就会自启 + 立刻跑起来。这里在全新安装时反过来关掉它。
+# 升级/重装时 PKG_UPGRADE=1（post-upgrade 里 export），跳过 → 保留用户的选择。
+#
+# 前提：本脚本（luci-app-dove）在守护进程包之后安装（apk 按依赖顺序装，
+# 实测 "(1/2) Installing dove (2/2) Installing luci-app-dove"）。
+if [ -z "$PKG_UPGRADE" ]; then
+	/etc/init.d/dove stop    2>/dev/null || true
+	/etc/init.d/dove disable 2>/dev/null || true
+fi
+
+return 0

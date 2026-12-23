@@ -1,0 +1,15 @@
+{
+	"luci-app-komari": {
+		"description": "Komari Monitor Agent",
+		"read": {
+			"uci": ["komari"],
+			"ubus": {
+				"service": ["list"],
+				"luci": ["getFeatures"]
+			}
+		},
+		"write": {
+			"uci": ["komari"]
+		}
+	}
+}
