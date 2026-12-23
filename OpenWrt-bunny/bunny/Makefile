@@ -4,9 +4,9 @@ PKG_NAME:=bunny
 PKG_VERSION:=1.12.20
 PKG_RELEASE:=1
 
-# sing-box-reF1nd source (qaz69s fork)
+# sing-box-reF1nd source (upstream reF1nd/sing-box)
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/qaz69s/sing-box-reF1nd.git
+PKG_SOURCE_URL:=https://github.com/reF1nd/sing-box.git
 PKG_SOURCE_VERSION:=44a53d96bc5f04c2c1a4d7763eba992fdf8d19fd
 PKG_MIRROR_HASH:=skip
 
@@ -31,7 +31,7 @@ define Package/bunny
   SECTION:=net
   CATEGORY:=Network
   TITLE:=The universal proxy platform (reF1nd)
-  URL:=https://github.com/qaz69s/sing-box-reF1nd
+  URL:=https://github.com/reF1nd/sing-box
   DEPENDS:=+ca-bundle +curl firewall4 +ip-full +kmod-inet-diag +kmod-nft-socket +kmod-nft-tproxy +kmod-tun
 endef
 

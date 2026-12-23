@@ -9,8 +9,8 @@ PKG_VERSION:=2.1.2
 PKG_RELEASE:=2
 
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/qaz69s/dae.git
-PKG_SOURCE_VERSION:=bbe5bc7a30ca28ff06f89aa9a218f136bcc8db5b
+PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
+PKG_SOURCE_VERSION:=460cec77f4365abfd9ea6fae04b66466dd4861cb
 PKG_MIRROR_HASH:=skip
 
 PKG_LICENSE:=AGPL-3.0-only
