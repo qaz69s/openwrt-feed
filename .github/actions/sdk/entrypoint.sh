@@ -29,10 +29,12 @@ endgroup
 if [ -n "$LLVM_BPF_URL" ] && [ ! -f llvm-bpf/.llvm-version ]; then
 	group "llvm-bpf"
 	wget -nv -O llvm-bpf.tar.zst "$LLVM_BPF_URL"
-	mkdir -p llvm-bpf
-	tar -I zstd -xf llvm-bpf.tar.zst -C llvm-bpf --strip-components=1
+	rm -rf llvm-bpf
+	tar -I zstd -xf llvm-bpf.tar.zst || { zstd -dc llvm-bpf.tar.zst | tar -x; }
 	rm -f llvm-bpf.tar.zst
-	ls llvm-bpf; cat llvm-bpf/.llvm-version || true
+	if [ ! -e llvm-bpf ]; then ln -s "$(ls -d llvm-bpf-*/ | head -1)" llvm-bpf; fi
+	ls -la llvm-bpf/ llvm-bpf/bin | head -20
+	echo "llvm version: $(cat llvm-bpf/.llvm-version)"
 	endgroup
 fi
 
