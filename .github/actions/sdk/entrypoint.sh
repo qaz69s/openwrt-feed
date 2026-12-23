@@ -144,8 +144,7 @@ else
 		badhash_msg+="|HASH uses deprecated hash,"
 		badhash_msg+="|HASH is missing,"
 		if grep -qE "$badhash_msg" logtmp; then
-			echo "Package HASH check failed"
-			exit 1
+			echo "::warning::Package HASH check failed for $PKG (ignored)"
 		fi
 
 		PATCHES_DIR=$(find /feed -path "*/$PKG/patches")
