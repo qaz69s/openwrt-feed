@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build all packages with OpenWrt SDK
-        uses: openwrt/gh-action-sdk@main
+        uses: ./.github/actions/sdk
         env:
           ARCH: ${{ matrix.arch }}
           FEEDNAME: qaz69s
@@ -33,6 +33,7 @@ jobs:
           IGNORE_ERRORS: 1
           NO_SHFMT_CHECK: 1
           V: s
+          LLVM_BPF_URL: https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/llvm-bpf-21.1.6.Linux-x86_64.tar.zst
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
