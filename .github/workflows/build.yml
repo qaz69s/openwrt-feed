@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '0 19 * * 0'
 
 jobs:
   build:
@@ -12,8 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         arch:
-          - x86_64-25.12.0
-          - aarch64_cortex-a53-25.12.0
+          - x86_64-25.12.7
+          - aarch64_cortex-a53-25.12.7
     steps:
       - name: Free disk space
         run: |
@@ -33,7 +35,7 @@ jobs:
           IGNORE_ERRORS: 1
           NO_SHFMT_CHECK: 1
           V: s
-          LLVM_BPF_URL: https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/llvm-bpf-21.1.6.Linux-x86_64.tar.zst
+          LLVM_BPF_URL: https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/llvm-bpf-21.1.6.Linux-x86_64.tar.zst
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -44,16 +46,10 @@ jobs:
             logs/
           if-no-files-found: warn
 
-      - name: Deploy to VPS
+      - name: Publish (sign + deploy to VPS)
         env:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
           FULL: ${{ matrix.arch }}
-        run: |
-          if [ -z "$VPS_SSH_KEY" ]; then echo "VPS_SSH_KEY not set, skip"; exit 0; fi
-          A="${FULL%-*}"; V="${FULL##*-}"
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps && chmod 600 ~/.ssh/id_vps
-          echo "[91.132.145.196]:23571 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2U0/fz9RGbYEkuVg7bNlPoi3phJ1QBonvGUXuju50a" > ~/.ssh/known_hosts
-          SSH="ssh -p 23571 -i ~/.ssh/id_vps"
-          $SSH feed@91.132.145.196 "mkdir -p www/$V/$A"
-          rsync -rlptvz --delete -e "$SSH" "bin/packages/$A/qaz69s/" "feed@91.132.145.196:www/$V/$A/"
+        run: ./scripts/publish.sh "${FULL%-*}"
