@@ -13,7 +13,7 @@ jobs:
       matrix:
         arch:
           - x86_64-25.12.0
-          - aarch64_generic-25.12.0
+          - aarch64_cortex-a53-25.12.0
     steps:
       - uses: actions/checkout@v4
 

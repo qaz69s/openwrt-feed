@@ -15,6 +15,6 @@ monkey, panda, panda-rust, panda-zig, pi, sheep, sun, tiger, turkey, zebra（原
 ```sh
 # 公钥：openssl ec -in private-key.pem -pubout > qaz69s.pem
 cp qaz69s.pem /etc/apk/keys/
-echo "https://<你的R2域名>/25.12.0/x86_64（arm64 为 25.12.0/aarch64_generic）/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
+echo "https://<你的R2域名>/25.12.0/x86_64（arm64 为 25.12.0/aarch64_cortex-a53）/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
 apk update && apk add luci-app-xxx
 ```
