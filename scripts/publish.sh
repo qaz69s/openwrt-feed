@@ -53,7 +53,7 @@ for V in $VERS; do
 	cp "$SRC"/*.apk "$D"/
 	U=$(jq -r --arg s "-$A-openwrt-$V.apk" '[.[].assets[] | select(.name|endswith($s))][0].browser_download_url // empty' /tmp/btf.json)
 	if [ -n "$U" ]; then curl -sL -o "$D/$(basename "$U")" "$U"; else echo "vmlinux-btf: none for $V/$A"; fi
-	if [ -f /tmp/nikki.apk ]; then cp /tmp/nikki.apk "$D/$(basename "$NURL")"; fi
+	if [ -f /tmp/nikki.apk ]; then N=$(basename "$NURL"); cp /tmp/nikki.apk "$D/${N/_x86_64.apk/.apk}"; fi  # index expects name-ver.apk, no arch suffix
 	( cd "$D"
 	  for p in *.apk; do /tmp/apk adbsign --allow-untrusted --sign-key /tmp/qaz69s-key.pem "$p" >/dev/null 2>&1 || true; done
 	  /tmp/apk mkndx --allow-untrusted --sign-key /tmp/qaz69s-key.pem --output packages.adb *.apk )
