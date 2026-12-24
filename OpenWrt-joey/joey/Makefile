@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey
 PKG_VERSION:=2.1.2
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
@@ -31,6 +31,9 @@ GO_PKG_TAGS:=trace
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/bpf.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
+
+# dae v2.1.2 needs go >= 1.27; SDK ships 1.26, let go fetch the newer toolchain
+GO_PKG_BUILD_VARS += GOTOOLCHAIN=go1.27.5
 
 define Package/joey
   SECTION:=net
