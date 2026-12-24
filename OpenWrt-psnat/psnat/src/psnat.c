@@ -1,0 +1,4444 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Policy & ECMP-aware IPv4 source NAT with pending-claim tracking. */
+#include <linux/atomic.h>
+#include <linux/bitmap.h>
+#include <linux/cgroup.h>
+#include <linux/errno.h>
+#include <linux/icmp.h>
+#include <linux/if_arp.h>
+#include <linux/if_ether.h>
+#include <linux/if_pppox.h>
+#include <linux/if_vlan.h>
+#include <linux/in.h>
+#include <linux/inetdevice.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/jhash.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/list.h>
+#include <linux/math64.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/netdevice.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/notifier.h>
+#include <linux/random.h>
+#include <linux/ratelimit.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
+#include <linux/sock_diag.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/version.h>
+#include <linux/workqueue.h>
+#include <uapi/linux/ppp_defs.h>
+#include <net/genetlink.h>
+#include <net/ip.h>
+#include <net/net_namespace.h>
+#include <net/netns/generic.h>
+#include <net/route.h>
+#include <net/netfilter/nf_conntrack_labels.h>
+#include <net/sock.h>
+#include <net/udp.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_core.h>
+#include <net/netfilter/nf_conntrack_zones.h>
+#include <net/netfilter/nf_nat.h>
+#include <net/netfilter/nf_nat_masquerade.h>
+
+#include "psnat_uapi.h"
+#include "selector.h"
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
+#error "psnat requires Linux 6.2 or newer (get_random_u32_below)"
+#endif
+#if !IS_ENABLED(CONFIG_NF_NAT_MASQUERADE)
+#error "psnat requires CONFIG_NF_NAT_MASQUERADE"
+#endif
+
+#define PSNAT_CLAIM_BUCKETS		128
+#define PSNAT_CLAIM_WAYS			8
+#define PSNAT_EXTEND_BURST		16
+#define PSNAT_CLAIM_REAP_INTERVAL	(HZ / 2)
+#define PSNAT_EIM_BUCKETS		512
+#define PSNAT_EIM_WAYS			4
+#define PSNAT_EIM_ANCHORS		2
+#define PSNAT_EIM_IDLE_TTL		(120 * HZ)
+#define PSNAT_EIM_UNCONFIRMED_GRACE	(2 * HZ)
+#define PSNAT_ECMP_INFLIGHT_BUCKETS	256
+#define PSNAT_ECMP_INFLIGHT_WAYS		4
+#define PSNAT_ECMP_INFLIGHT_TIMEOUT	((5 * HZ) / 2)
+#define PSNAT_ECMP_DST_BUCKETS		512
+#define PSNAT_ECMP_DST_WAYS		4
+/* A learned port stays busy for its destination while the flow that measured it
+ * lives, so these bound how many long-lived (proxy) flows per destination can
+ * run before new ones find every preferred port taken and fall back.
+ */
+#define PSNAT_ECMP_TOP_PORTS		128
+#define PSNAT_ECMP_CANDIDATES		PSNAT_ECMP_TOP_PORTS
+#define PSNAT_ECMP_MIN_PORTS		4
+#define PSNAT_ECMP_EXPLORE_DENOM		5
+#define PSNAT_ECMP_REFILL_EXPLORE_DENOM	3
+#define PSNAT_ECMP_PORT_TTL		(1800 * HZ)
+#define PSNAT_ECMP_PORT_STALE_AGE	(300 * HZ)
+#define PSNAT_ECMP_DST_IDLE_TTL		(3600 * HZ)
+#define PSNAT_ECMP_FAIL_COOLDOWN		(60 * HZ)
+#define PSNAT_ECMP_TIER_MAX		4u
+/* Microsecond units via div_u64 (32-bit safe). */
+#define PSNAT_ECMP_MIN_RTT_US		50000u
+#define PSNAT_ECMP_EVICT_RTT_US		25000u
+#define PSNAT_ECMP_TIER_SLACK_US		5000u
+#define PSNAT_ECMP_RETRANS_US		950000u
+#define PSNAT_ECMP_FAIL_PENALTY_US	500000u
+#define PSNAT_ECMP_MAX_FAILS		8u
+
+struct psnat_policy {
+	u32 id;
+	struct list_head list;
+	struct rcu_head rcu;
+	bool by_ifindex;
+	int ifindex;
+	bool auto_budget;
+	struct ratelimit_state extend_limit;
+	char ifname[IFNAMSIZ];
+	char ingress_ifname[IFNAMSIZ];
+	char eif_cgroups[PSNAT_EIF_CGROUPS_LEN];
+	__be32 public_ip;
+	u32 flags;
+	u32 count;
+	u32 budget;
+	u32 stride;
+	u8 port_bits[PSNAT_BITMAP_BYTES];
+	/* ports[0..count-1] followed by precomputed hybrid order[0..count-1]. */
+	u16 data[];
+};
+
+struct psnat_claim_key {
+	__be32 remote_ip;
+	__be32 public_ip;
+	__be16 remote_port;
+	__be16 public_port;
+	u16 zone_id;
+	u8 proto;
+	u8 pad;
+};
+
+struct psnat_claim_slot {
+	struct psnat_claim_key key;
+	struct nf_conn *ct;
+};
+
+struct psnat_claim_bucket {
+	spinlock_t lock;
+	struct psnat_claim_slot slots[PSNAT_CLAIM_WAYS];
+};
+
+struct psnat_claim_table {
+	u32 hash_seed;
+	atomic_t active;
+	struct psnat_claim_bucket buckets[PSNAT_CLAIM_BUCKETS];
+};
+
+struct psnat_eim_key {
+	__be32 src_ip;
+	__be32 public_ip;
+	__be16 src_port;
+	u16 zone_id;
+	u8 proto;
+	u8 pad[3];
+};
+
+struct psnat_eim_slot {
+	struct psnat_eim_key key;
+	u16 public_port; /* host order; 0 = unused */
+	u16 pad;
+	unsigned long last_used;
+	struct nf_conn *anchors[PSNAT_EIM_ANCHORS];
+	unsigned long anchor_born[PSNAT_EIM_ANCHORS];
+};
+
+struct psnat_eim_bucket {
+	spinlock_t lock;
+	struct psnat_eim_slot slots[PSNAT_EIM_WAYS];
+};
+
+#define PSNAT_EIF_BUCKETS		1024
+#define PSNAT_EIF_MAPS			16384
+#define PSNAT_EIF_FLOWS			32768
+#define PSNAT_EIF_MAP_FLOWS		64
+
+/* One tracked conntrack entry that keeps its mapping alive. */
+struct psnat_eif_flow {
+	struct hlist_node node;
+	struct nf_conn *ct;
+	unsigned long born;
+	bool inbound;
+};
+
+/* One public UDP endpoint and the single internal endpoint that owns it. */
+struct psnat_eif_map {
+	struct hlist_node node;
+	struct hlist_head flows;
+	unsigned int n_flows;
+	u32 policy_id;
+	int ifindex;
+	__be32 public_ip;
+	__be32 src_ip;
+	__be16 public_port;
+	__be16 src_port;
+	u16 zone_id;		/* public side */
+	u16 src_zone_id;	/* internal side */
+	__u32 owner_cookie[2];	/* router socket that opened it, 0 for a host */
+};
+
+struct psnat_eif_bucket {
+	spinlock_t lock;
+	struct hlist_head maps;
+};
+
+struct psnat_eim_table {
+	struct psnat_eif_bucket reverse[PSNAT_EIF_BUCKETS];
+	atomic_t eif_maps;
+	atomic_t eif_flows;
+	u32 hash_seed;
+	atomic_t active;
+	atomic_t port_use[65536];
+	struct psnat_eim_bucket buckets[PSNAT_EIM_BUCKETS];
+};
+
+struct psnat_ecmp_inflight_key {
+	__be32 remote_ip;
+	__be32 public_ip;
+	__be16 remote_port;
+	u16 public_port; /* host order */
+	u16 zone_id;
+	u8 proto;
+	u8 pad;
+};
+
+struct psnat_ecmp_inflight_slot {
+	struct psnat_ecmp_inflight_key key;
+	unsigned long ct_cookie;
+	u64 t_syn_ns;
+	unsigned long born;
+	u8 used;
+	u8 explored;
+	u8 pad[6];
+};
+
+struct psnat_ecmp_inflight_bucket {
+	spinlock_t lock;
+	struct psnat_ecmp_inflight_slot slots[PSNAT_ECMP_INFLIGHT_WAYS];
+};
+
+struct psnat_ecmp_dst_key {
+	__be32 remote_ip;
+	__be32 public_ip;
+	__be16 remote_port;
+	u16 zone_id;
+	u8 proto;
+	u8 pad[3];
+};
+
+struct psnat_ecmp_port {
+	u16 port; /* host order; 0 = empty */
+	u16 fails;
+	u32 rtt_us;
+	unsigned long last_seen;
+	unsigned long last_fail;
+};
+
+struct psnat_ecmp_dst {
+	struct psnat_ecmp_dst_key key;
+	unsigned long last_used;
+	u32 baseline_rtt_us;
+	u8 used;
+	u8 warmed;
+	u8 pad[2];
+	u64 hits;
+	struct psnat_ecmp_port ports[PSNAT_ECMP_TOP_PORTS];
+};
+
+struct psnat_ecmp_dst_bucket {
+	spinlock_t lock;
+	struct psnat_ecmp_dst slots[PSNAT_ECMP_DST_WAYS];
+};
+
+struct psnat_ecmp_table {
+	u32 hash_seed;
+	atomic_t gen;
+	atomic_t inflight_active;
+	atomic_t udp_inflight_active;
+	atomic_t dsts_active;
+	struct psnat_ecmp_inflight_bucket inflight[PSNAT_ECMP_INFLIGHT_BUCKETS];
+	struct psnat_ecmp_dst_bucket dsts[PSNAT_ECMP_DST_BUCKETS];
+};
+
+#ifdef CONFIG_NETFILTER_INGRESS
+struct psnat_ecmp_dev_hook {
+	struct list_head list;
+	struct rcu_head rcu;
+	struct net_device *dev;
+	struct nf_hook_ops hook;
+};
+#endif
+
+struct psnat_stats {
+	atomic64_t selected;
+	atomic64_t pending_hits;
+	atomic64_t recheck_hits;
+	atomic64_t exhausted;
+	atomic64_t extended;
+	atomic64_t budget_miss;
+	atomic64_t claim_overflow;
+	atomic64_t claims_reaped;
+	atomic64_t nat_fail;
+	atomic64_t icmp_mapped;
+	atomic64_t eim_hits;
+	atomic64_t eim_misses;
+	atomic64_t eim_conflicts;
+	atomic64_t eim_evictions;
+	atomic64_t ecmp_hits;
+	atomic64_t ecmp_explores;
+	atomic64_t ecmp_fallbacks;
+	atomic64_t ecmp_samples;
+	atomic64_t ecmp_timeouts;
+};
+
+struct psnat_net {
+	struct mutex lock;
+	struct list_head policies;
+#ifdef CONFIG_NETFILTER_INGRESS
+	struct list_head ecmp_dev_hooks;
+#endif
+	struct net *net;
+	struct work_struct unhook_work;
+	unsigned int policy_count;
+	/* Bumped under lock on every policy list change; never 0 (see dump). */
+	unsigned int policy_gen;
+	bool hook_registered;
+	bool ecmp_hook_registered;
+	bool reap_stop;
+	bool eif_used;
+	struct nf_hook_ops nat_hook;
+	struct nf_hook_ops dnat_hook;
+	struct nf_hook_ops eif_hooks[2];	/* router services, in and out */
+	struct nf_hook_ops ecmp_hook;
+	struct psnat_claim_table *claims;
+	struct psnat_eim_table *eim;
+	struct psnat_ecmp_table *ecmp;
+	struct delayed_work reaper;
+	struct psnat_stats stats;
+};
+
+static unsigned int psnat_net_id __read_mostly;
+static struct genl_family psnat_family;
+
+static inline u32 psnat_claim_hash(const struct psnat_claim_table *claims,
+				  const struct psnat_claim_key *key)
+{
+	return jhash(key, sizeof(*key), claims->hash_seed) &
+	       (PSNAT_CLAIM_BUCKETS - 1);
+}
+
+static inline bool psnat_claim_slot_stale(const struct psnat_claim_slot *slot)
+{
+	struct nf_conn *ct = slot->ct;
+
+	/* A queued packet may still confirm after an arbitrary delay. */
+	return nf_ct_is_confirmed(ct) || nf_ct_is_dying(ct) ||
+	       refcount_read(&ct->ct_general.use) <= 1;
+}
+
+static struct psnat_claim_table *psnat_claim_table_alloc(void)
+{
+	struct psnat_claim_table *claims;
+	unsigned int i;
+
+	claims = kvzalloc(sizeof(*claims), GFP_KERNEL);
+	if (!claims)
+		return NULL;
+
+	claims->hash_seed = get_random_u32();
+	atomic_set(&claims->active, 0);
+	for (i = 0; i < PSNAT_CLAIM_BUCKETS; i++)
+		spin_lock_init(&claims->buckets[i].lock);
+
+	return claims;
+}
+
+static unsigned int psnat_claim_sweep_bucket(struct psnat_claim_table *claims,
+					    struct psnat_claim_bucket *bucket,
+					    bool drain_all)
+{
+	struct nf_conn *to_put[PSNAT_CLAIM_WAYS];
+	unsigned int n_put = 0, i;
+
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_CLAIM_WAYS; i++) {
+		struct psnat_claim_slot *slot = &bucket->slots[i];
+
+		if (!slot->ct)
+			continue;
+		if (drain_all || psnat_claim_slot_stale(slot)) {
+			to_put[n_put++] = slot->ct;
+			slot->ct = NULL;
+			atomic_dec(&claims->active);
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+
+	return n_put;
+}
+
+static void psnat_claim_table_drain(struct psnat_net *pnet)
+{
+	struct psnat_claim_table *claims = pnet->claims;
+	unsigned int b, reaped = 0;
+
+	if (!claims)
+		return;
+
+	for (b = 0; b < PSNAT_CLAIM_BUCKETS; b++)
+		reaped += psnat_claim_sweep_bucket(claims, &claims->buckets[b],
+						  true);
+
+	if (reaped)
+		atomic64_add(reaped, &pnet->stats.claims_reaped);
+}
+
+static inline u32 psnat_eim_hash(const struct psnat_eim_table *eim,
+				const struct psnat_eim_key *key)
+{
+	return jhash(key, sizeof(*key), eim->hash_seed) &
+	       (PSNAT_EIM_BUCKETS - 1);
+}
+
+static inline bool psnat_eim_anchor_dead(struct nf_conn *ct, unsigned long born,
+					unsigned long now)
+{
+	if (nf_ct_is_dying(ct) || refcount_read(&ct->ct_general.use) <= 1)
+		return true;
+	/* If an unconfirmed packet is dropped after NAT setup, both claim and
+	 * EIM tables hold a ref (use == 2). Release the EIM anchor after a short
+	 * grace window so psnat_claim_reaper observes use <= 1 and reclaims ct.
+	 * Confirmed flows keep their anchor for their entire conntrack lifetime
+	 * (including while hardware/software flow-offloaded).
+	 */
+	return !nf_ct_is_confirmed(ct) &&
+	       time_after_eq(now, born + PSNAT_EIM_UNCONFIRMED_GRACE);
+}
+
+static struct psnat_eim_table *psnat_eim_table_alloc(void)
+{
+	struct psnat_eim_table *eim;
+	unsigned int i;
+
+	eim = kvzalloc(sizeof(*eim), GFP_KERNEL);
+	if (!eim)
+		return NULL;
+
+	eim->hash_seed = get_random_u32();
+	for (i = 0; i < PSNAT_EIF_BUCKETS; i++)
+		spin_lock_init(&eim->reverse[i].lock);
+	atomic_set(&eim->active, 0);
+	for (i = 0; i < PSNAT_EIM_BUCKETS; i++)
+		spin_lock_init(&eim->buckets[i].lock);
+
+	return eim;
+}
+
+static bool psnat_eim_slot_prune_locked(struct psnat_eim_slot *slot,
+				       unsigned long now,
+				       struct nf_conn **to_put,
+				       unsigned int *n_put)
+{
+	bool live = false;
+	unsigned int a;
+
+	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
+		struct nf_conn *ct = slot->anchors[a];
+
+		if (!ct)
+			continue;
+		if (psnat_eim_anchor_dead(ct, slot->anchor_born[a], now)) {
+			to_put[(*n_put)++] = ct;
+			slot->anchors[a] = NULL;
+		} else {
+			live = true;
+		}
+	}
+	return live;
+}
+
+static void psnat_eim_slot_clear_locked(struct psnat_eim_table *eim,
+				       struct psnat_eim_slot *slot,
+				       struct nf_conn **to_put,
+				       unsigned int *n_put)
+{
+	unsigned int a;
+
+	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
+		if (slot->anchors[a]) {
+			to_put[(*n_put)++] = slot->anchors[a];
+			slot->anchors[a] = NULL;
+		}
+	}
+	if (slot->public_port) {
+		atomic_dec(&eim->port_use[slot->public_port]);
+		atomic_dec(&eim->active);
+		slot->public_port = 0;
+	}
+}
+
+static void psnat_eim_sweep_bucket(struct psnat_eim_table *eim,
+				  struct psnat_eim_bucket *bucket,
+				  bool drain_all)
+{
+	struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS + 1];
+	unsigned long now = jiffies;
+	unsigned int n_put = 0, i;
+
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+		struct psnat_eim_slot *slot = &bucket->slots[i];
+
+		if (!slot->public_port)
+			continue;
+		if (drain_all) {
+			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		} else if (!psnat_eim_slot_prune_locked(slot, now, to_put, &n_put) &&
+			   time_after_eq(now, slot->last_used + PSNAT_EIM_IDLE_TTL)) {
+			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+}
+
+static void psnat_eim_table_drain(struct psnat_net *pnet)
+{
+	struct psnat_eim_table *eim = pnet->eim;
+	unsigned int b;
+
+	if (!eim)
+		return;
+
+	for (b = 0; b < PSNAT_EIM_BUCKETS; b++)
+		psnat_eim_sweep_bucket(eim, &eim->buckets[b], true);
+}
+
+static void psnat_eim_flush_ip(struct psnat_net *pnet, __be32 ip)
+{
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	unsigned int b, i;
+
+	if (!eim || !ip)
+		return;
+
+	for (b = 0; b < PSNAT_EIM_BUCKETS; b++) {
+		struct psnat_eim_bucket *bucket = &eim->buckets[b];
+		struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS];
+		unsigned int n_put = 0;
+
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+			struct psnat_eim_slot *slot = &bucket->slots[i];
+
+			if (slot->public_port && slot->key.public_ip == ip)
+				psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		}
+		spin_unlock_bh(&bucket->lock);
+
+		for (i = 0; i < n_put; i++)
+			nf_ct_put(to_put[i]);
+	}
+}
+
+static void psnat_maybe_drain_eim_locked(struct psnat_net *pnet)
+{
+	struct psnat_policy *pol;
+
+	if (!pnet->eim)
+		return;
+
+	list_for_each_entry(pol, &pnet->policies, list) {
+		if (pol->flags & PSNAT_POLICY_F_EIM_UDP)
+			return;
+	}
+
+	if (pnet->hook_registered)
+		synchronize_rcu();
+	psnat_eim_table_drain(pnet);
+}
+
+static bool psnat_eim_lookup(struct psnat_net *pnet,
+			    const struct psnat_eim_key *key, u16 *port_out)
+{
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS + 1];
+	struct psnat_eim_bucket *bucket;
+	unsigned long now = jiffies;
+	unsigned int n_put = 0, i;
+	bool found = false;
+
+	if (!eim)
+		return false;
+
+	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+		struct psnat_eim_slot *slot = &bucket->slots[i];
+
+		if (!slot->public_port)
+			continue;
+		if (!psnat_eim_slot_prune_locked(slot, now, to_put, &n_put) &&
+		    time_after_eq(now, slot->last_used + PSNAT_EIM_IDLE_TTL)) {
+			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			continue;
+		}
+		if (!memcmp(&slot->key, key, sizeof(*key))) {
+			*port_out = slot->public_port;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+
+	return found;
+}
+
+static int psnat_eim_anchor_tier(const struct nf_conn *ct)
+{
+	if (!nf_ct_is_confirmed(ct))
+		return 0;
+	if (!test_bit(IPS_ASSURED_BIT, &ct->status))
+		return 1;
+	return 2;
+}
+
+static bool psnat_eim_slot_assured_locked(const struct psnat_eim_slot *slot)
+{
+	unsigned int a;
+
+	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
+		struct nf_conn *ct = slot->anchors[a];
+
+		if (ct && test_bit(IPS_ASSURED_BIT, &ct->status))
+			return true;
+	}
+	return false;
+}
+
+static void psnat_eim_slot_add_anchor_locked(struct psnat_eim_slot *slot,
+					    struct nf_conn *ct,
+					    unsigned long now,
+					    struct nf_conn **to_put,
+					    unsigned int *n_put)
+{
+	unsigned int a, victim = 0;
+	int victim_tier;
+	unsigned long victim_exp;
+
+	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
+		if (slot->anchors[a] == ct)
+			return;
+	}
+	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
+		if (!slot->anchors[a]) {
+			nf_conntrack_get(&ct->ct_general);
+			slot->anchors[a] = ct;
+			slot->anchor_born[a] = now;
+			return;
+		}
+	}
+
+	victim_tier = psnat_eim_anchor_tier(slot->anchors[0]);
+	victim_exp = victim_tier > 0 ? nf_ct_expires(slot->anchors[0]) : 0;
+	for (a = 1; a < PSNAT_EIM_ANCHORS; a++) {
+		int tier = psnat_eim_anchor_tier(slot->anchors[a]);
+		unsigned long exp = tier > 0 ? nf_ct_expires(slot->anchors[a]) : 0;
+
+		if (tier < victim_tier ||
+		    (tier == victim_tier &&
+		     (exp < victim_exp ||
+		      (exp == victim_exp &&
+		       time_before(slot->anchor_born[a],
+				   slot->anchor_born[victim]))))) {
+			victim = a;
+			victim_tier = tier;
+			victim_exp = exp;
+		}
+	}
+
+	to_put[(*n_put)++] = slot->anchors[victim];
+	nf_conntrack_get(&ct->ct_general);
+	slot->anchors[victim] = ct;
+	slot->anchor_born[victim] = now;
+}
+
+static u16 psnat_eim_publish(struct psnat_net *pnet,
+			    const struct psnat_eim_key *key, u16 port,
+			    struct nf_conn *ct, bool force_update,
+			    const u8 *allowed_bits, bool *anchored)
+{
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS + 1];
+	struct psnat_eim_bucket *bucket;
+	unsigned long now = jiffies;
+	unsigned int n_put = 0, i;
+	int match_idx = -1, free_idx = -1, idle_victim = -1, unassured_victim = -1;
+	u16 result = port;
+	bool evicted = false;
+
+	*anchored = false;
+	if (!eim || !port)
+		return port;
+
+	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+		struct psnat_eim_slot *slot = &bucket->slots[i];
+		bool live;
+
+		if (!slot->public_port) {
+			if (free_idx < 0)
+				free_idx = (int)i;
+			continue;
+		}
+		live = psnat_eim_slot_prune_locked(slot, now, to_put, &n_put);
+		if (!live && time_after_eq(now, slot->last_used + PSNAT_EIM_IDLE_TTL)) {
+			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			if (free_idx < 0)
+				free_idx = (int)i;
+			continue;
+		}
+		if (!memcmp(&slot->key, key, sizeof(*key))) {
+			match_idx = (int)i;
+			continue;
+		}
+		if (!live) {
+			if (idle_victim < 0 ||
+			    time_before(slot->last_used,
+					bucket->slots[idle_victim].last_used))
+				idle_victim = (int)i;
+		} else if (!psnat_eim_slot_assured_locked(slot)) {
+			if (unassured_victim < 0 ||
+			    time_before(slot->last_used,
+					bucket->slots[unassured_victim].last_used))
+				unassured_victim = (int)i;
+		}
+	}
+
+	if (match_idx >= 0) {
+		struct psnat_eim_slot *slot = &bucket->slots[match_idx];
+
+		if (slot->public_port == port) {
+			slot->last_used = now;
+			psnat_eim_slot_add_anchor_locked(slot, ct, now, to_put,
+							&n_put);
+			*anchored = true;
+		} else if (force_update &&
+			   (!allowed_bits ||
+			    !psnat_port_test(allowed_bits, slot->public_port))) {
+			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			slot->key = *key;
+			slot->public_port = port;
+			slot->last_used = now;
+			atomic_inc(&eim->port_use[port]);
+			atomic_inc(&eim->active);
+			psnat_eim_slot_add_anchor_locked(slot, ct, now, to_put,
+							&n_put);
+			*anchored = true;
+		} else if (allowed_bits && psnat_port_test(allowed_bits, slot->public_port)) {
+			/* A concurrent publisher may use a different policy or
+			 * generation. Keep our claim unless its port is legal here.
+			 */
+			slot->last_used = now;
+			result = slot->public_port;
+		}
+	} else {
+		int idx = free_idx >= 0 ? free_idx :
+			  (idle_victim >= 0 ? idle_victim : unassured_victim);
+
+		if (idx >= 0) {
+			struct psnat_eim_slot *slot = &bucket->slots[idx];
+
+			if (free_idx < 0) {
+				psnat_eim_slot_clear_locked(eim, slot, to_put,
+							   &n_put);
+				evicted = true;
+			}
+			slot->key = *key;
+			slot->public_port = port;
+			slot->last_used = now;
+			atomic_inc(&eim->port_use[port]);
+			atomic_inc(&eim->active);
+			psnat_eim_slot_add_anchor_locked(slot, ct, now, to_put,
+							&n_put);
+			*anchored = true;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+
+	if (evicted)
+		atomic64_inc(&pnet->stats.eim_evictions);
+
+	if (*anchored && !READ_ONCE(pnet->reap_stop) &&
+	    !delayed_work_pending(&pnet->reaper))
+		schedule_delayed_work(&pnet->reaper, PSNAT_CLAIM_REAP_INTERVAL);
+
+	return result;
+}
+
+/* Forget a cached binding, unless a concurrent flow already moved it. */
+static void psnat_eim_forget(struct psnat_net *pnet,
+			    const struct psnat_eim_key *key, u16 port)
+{
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	struct nf_conn *to_put[PSNAT_EIM_ANCHORS];
+	struct psnat_eim_bucket *bucket;
+	unsigned int n_put = 0, i;
+
+	if (!eim)
+		return;
+
+	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+		struct psnat_eim_slot *slot = &bucket->slots[i];
+
+		if (slot->public_port == port &&
+		    !memcmp(&slot->key, key, sizeof(*key))) {
+			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			break;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+}
+
+/* Restart the idle timer of a cached binding. Caller has BHs disabled. */
+static void psnat_eim_touch(struct psnat_eim_table *eim,
+			   const struct psnat_eim_key *key, u16 port)
+{
+	struct psnat_eim_bucket *bucket = &eim->buckets[psnat_eim_hash(eim, key)];
+	unsigned int i;
+
+	spin_lock(&bucket->lock);
+	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+		struct psnat_eim_slot *slot = &bucket->slots[i];
+
+		if (slot->public_port == port &&
+		    !memcmp(&slot->key, key, sizeof(*key))) {
+			slot->last_used = jiffies;
+			break;
+		}
+	}
+	spin_unlock(&bucket->lock);
+}
+
+static void psnat_eim_detach_anchor(struct psnat_net *pnet,
+				   const struct psnat_eim_key *key,
+				   struct nf_conn *ct)
+{
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	struct nf_conn *put_ct = NULL;
+	struct psnat_eim_bucket *bucket;
+	unsigned int i, a;
+
+	if (!eim)
+		return;
+
+	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
+		struct psnat_eim_slot *slot = &bucket->slots[i];
+
+		if (!slot->public_port || memcmp(&slot->key, key, sizeof(*key)))
+			continue;
+		for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
+			if (slot->anchors[a] == ct) {
+				put_ct = ct;
+				slot->anchors[a] = NULL;
+				break;
+			}
+		}
+		if (put_ct)
+			break;
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	if (put_ct)
+		nf_ct_put(put_ct);
+}
+
+static inline u32 psnat_ecmp_inflight_hash(const struct psnat_ecmp_table *ecmp,
+					  const struct psnat_ecmp_inflight_key *key)
+{
+	return jhash(key, sizeof(*key), ecmp->hash_seed) &
+	       (PSNAT_ECMP_INFLIGHT_BUCKETS - 1);
+}
+
+static inline u32 psnat_ecmp_dst_hash(const struct psnat_ecmp_table *ecmp,
+				     const struct psnat_ecmp_dst_key *key)
+{
+	return jhash(key, sizeof(*key), ecmp->hash_seed) &
+	       (PSNAT_ECMP_DST_BUCKETS - 1);
+}
+
+static inline u32 psnat_ecmp_port_score(const struct psnat_ecmp_port *p)
+{
+	u64 sc = (u64)p->rtt_us + (u64)p->fails * PSNAT_ECMP_FAIL_PENALTY_US;
+
+	return sc > U32_MAX ? U32_MAX : (u32)sc;
+}
+
+static inline void psnat_ecmp_gen_bump(struct psnat_ecmp_table *ecmp)
+{
+	if (atomic_inc_return(&ecmp->gen) == 0)
+		atomic_inc(&ecmp->gen);
+}
+
+static struct psnat_ecmp_table *psnat_ecmp_table_alloc(void)
+{
+	struct psnat_ecmp_table *ecmp;
+	unsigned int i;
+
+	ecmp = kvzalloc(sizeof(*ecmp), GFP_KERNEL);
+	if (!ecmp)
+		return NULL;
+
+	ecmp->hash_seed = get_random_u32();
+	atomic_set(&ecmp->gen, 1);
+	atomic_set(&ecmp->inflight_active, 0);
+	atomic_set(&ecmp->udp_inflight_active, 0);
+	atomic_set(&ecmp->dsts_active, 0);
+	for (i = 0; i < PSNAT_ECMP_INFLIGHT_BUCKETS; i++)
+		spin_lock_init(&ecmp->inflight[i].lock);
+	for (i = 0; i < PSNAT_ECMP_DST_BUCKETS; i++)
+		spin_lock_init(&ecmp->dsts[i].lock);
+
+	return ecmp;
+}
+
+static inline void psnat_ecmp_inflight_slot_clear(struct psnat_ecmp_table *ecmp,
+						 struct psnat_ecmp_inflight_slot *s)
+{
+	if (!s->used)
+		return;
+	if (s->key.proto == IPPROTO_UDP)
+		atomic_dec(&ecmp->udp_inflight_active);
+	s->used = 0;
+	atomic_dec(&ecmp->inflight_active);
+}
+
+static void psnat_ecmp_table_drain(struct psnat_net *pnet)
+{
+	struct psnat_ecmp_table *ecmp = pnet->ecmp;
+	unsigned int b, i;
+
+	if (!ecmp)
+		return;
+
+	for (b = 0; b < PSNAT_ECMP_INFLIGHT_BUCKETS; b++) {
+		struct psnat_ecmp_inflight_bucket *bucket = &ecmp->inflight[b];
+
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_ECMP_INFLIGHT_WAYS; i++)
+			psnat_ecmp_inflight_slot_clear(ecmp, &bucket->slots[i]);
+		spin_unlock_bh(&bucket->lock);
+	}
+
+	for (b = 0; b < PSNAT_ECMP_DST_BUCKETS; b++) {
+		struct psnat_ecmp_dst_bucket *bucket = &ecmp->dsts[b];
+
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_ECMP_DST_WAYS; i++) {
+			if (bucket->slots[i].used) {
+				memset(&bucket->slots[i], 0, sizeof(bucket->slots[i]));
+				atomic_dec(&ecmp->dsts_active);
+				psnat_ecmp_gen_bump(ecmp);
+			}
+		}
+		spin_unlock_bh(&bucket->lock);
+	}
+}
+
+static void psnat_ecmp_flush_ip(struct psnat_net *pnet, __be32 ip)
+{
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	unsigned int b, i;
+
+	if (!ecmp || !ip)
+		return;
+
+	for (b = 0; b < PSNAT_ECMP_INFLIGHT_BUCKETS; b++) {
+		struct psnat_ecmp_inflight_bucket *bucket = &ecmp->inflight[b];
+
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_ECMP_INFLIGHT_WAYS; i++) {
+			struct psnat_ecmp_inflight_slot *s = &bucket->slots[i];
+
+			if (s->used && s->key.public_ip == ip)
+				psnat_ecmp_inflight_slot_clear(ecmp, s);
+		}
+		spin_unlock_bh(&bucket->lock);
+	}
+
+	for (b = 0; b < PSNAT_ECMP_DST_BUCKETS; b++) {
+		struct psnat_ecmp_dst_bucket *bucket = &ecmp->dsts[b];
+
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_ECMP_DST_WAYS; i++) {
+			struct psnat_ecmp_dst *s = &bucket->slots[i];
+
+			if (s->used && s->key.public_ip == ip) {
+				memset(s, 0, sizeof(*s));
+				atomic_dec(&ecmp->dsts_active);
+				psnat_ecmp_gen_bump(ecmp);
+			}
+		}
+		spin_unlock_bh(&bucket->lock);
+	}
+}
+
+static void psnat_ecmp_inflight_put(struct psnat_net *pnet,
+				   const struct psnat_ecmp_inflight_key *key,
+				   unsigned long ct_cookie, bool explored)
+{
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	struct psnat_ecmp_inflight_bucket *bucket;
+	unsigned long now = jiffies;
+	u64 t_now = ktime_get_ns();
+	int idx = -1, oldest = 0;
+	unsigned int i;
+
+	if (!ecmp)
+		return;
+
+	bucket = &ecmp->inflight[psnat_ecmp_inflight_hash(ecmp, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_ECMP_INFLIGHT_WAYS; i++) {
+		struct psnat_ecmp_inflight_slot *s = &bucket->slots[i];
+
+		if (!s->used) {
+			if (idx < 0)
+				idx = (int)i;
+			continue;
+		}
+		if (!memcmp(&s->key, key, sizeof(*key))) {
+			idx = (int)i;
+			break;
+		}
+		if (time_after_eq(now, s->born + PSNAT_ECMP_INFLIGHT_TIMEOUT)) {
+			psnat_ecmp_inflight_slot_clear(ecmp, s);
+			if (idx < 0)
+				idx = (int)i;
+			continue;
+		}
+		if (time_before(s->born, bucket->slots[oldest].born))
+			oldest = (int)i;
+	}
+	if (idx < 0)
+		idx = oldest;
+	psnat_ecmp_inflight_slot_clear(ecmp, &bucket->slots[idx]);
+	atomic_inc(&ecmp->inflight_active);
+	if (key->proto == IPPROTO_UDP)
+		atomic_inc(&ecmp->udp_inflight_active);
+	bucket->slots[idx].key = *key;
+	bucket->slots[idx].ct_cookie = ct_cookie;
+	bucket->slots[idx].t_syn_ns = t_now;
+	bucket->slots[idx].born = now;
+	bucket->slots[idx].used = 1;
+	bucket->slots[idx].explored = explored ? 1 : 0;
+	spin_unlock_bh(&bucket->lock);
+
+	if (!READ_ONCE(pnet->reap_stop) && !delayed_work_pending(&pnet->reaper))
+		schedule_delayed_work(&pnet->reaper, PSNAT_CLAIM_REAP_INTERVAL);
+}
+
+static bool psnat_ecmp_inflight_pop(struct psnat_ecmp_table *ecmp,
+				   const struct psnat_ecmp_inflight_key *key,
+				   unsigned long ct_cookie, u64 *t_syn_out,
+				   bool *explored_out)
+{
+	struct psnat_ecmp_inflight_bucket *bucket;
+	unsigned long now = jiffies;
+	bool found = false;
+	unsigned int i;
+
+	bucket = &ecmp->inflight[psnat_ecmp_inflight_hash(ecmp, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_ECMP_INFLIGHT_WAYS; i++) {
+		struct psnat_ecmp_inflight_slot *s = &bucket->slots[i];
+
+		if (!s->used)
+			continue;
+		if ((!ct_cookie || s->ct_cookie == ct_cookie) &&
+		    !memcmp(&s->key, key, sizeof(*key))) {
+			if (time_before(now, s->born + PSNAT_ECMP_INFLIGHT_TIMEOUT)) {
+				*t_syn_out = s->t_syn_ns;
+				*explored_out = s->explored != 0;
+				found = true;
+			}
+			psnat_ecmp_inflight_slot_clear(ecmp, s);
+			break;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+	return found;
+}
+
+static inline bool psnat_ecmp_port_cooling_down(const struct psnat_ecmp_port *p,
+					       unsigned long now)
+{
+	return p->fails > 0 &&
+	       time_before(now, p->last_fail +
+			   (unsigned long)p->fails * PSNAT_ECMP_FAIL_COOLDOWN);
+}
+
+static bool psnat_ecmp_dst_is_warm(const struct psnat_ecmp_dst *s,
+				  unsigned long now)
+{
+	unsigned int i, fresh = 0;
+
+	for (i = 0; i < PSNAT_ECMP_TOP_PORTS; i++) {
+		const struct psnat_ecmp_port *p = &s->ports[i];
+
+		if (p->port && p->fails == 0 &&
+		    time_before(now, p->last_seen + PSNAT_ECMP_PORT_TTL)) {
+			if (++fresh >= PSNAT_ECMP_MIN_PORTS || s->warmed)
+				return true;
+		}
+	}
+	return false;
+}
+
+static void psnat_ecmp_record(struct psnat_net *pnet,
+			     const struct psnat_ecmp_dst_key *dkey, u16 port,
+			     u32 obs_us, bool is_timeout, bool explored)
+{
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	struct psnat_ecmp_dst_bucket *bucket;
+	struct psnat_ecmp_dst *dst = NULL;
+	unsigned long now = jiffies;
+	bool is_bad = is_timeout || obs_us >= PSNAT_ECMP_RETRANS_US;
+	int match_d = -1, free_d = -1;
+	int match_p = -1, free_p = -1, worst_p = -1;
+	u32 worst_sc = 0;
+	unsigned int i, fresh_cnt = 0;
+
+	if (!ecmp || !port)
+		return;
+
+	bucket = &ecmp->dsts[psnat_ecmp_dst_hash(ecmp, dkey)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_ECMP_DST_WAYS; i++) {
+		struct psnat_ecmp_dst *s = &bucket->slots[i];
+
+		if (!s->used) {
+			if (free_d < 0)
+				free_d = (int)i;
+			continue;
+		}
+		if (time_after_eq(now, s->last_used + PSNAT_ECMP_DST_IDLE_TTL)) {
+			memset(s, 0, sizeof(*s));
+			atomic_dec(&ecmp->dsts_active);
+			psnat_ecmp_gen_bump(ecmp);
+			if (free_d < 0)
+				free_d = (int)i;
+			continue;
+		}
+		if (!memcmp(&s->key, dkey, sizeof(*dkey))) {
+			match_d = (int)i;
+			break;
+		}
+	}
+
+	if (match_d >= 0) {
+		dst = &bucket->slots[match_d];
+		dst->last_used = now;
+	} else {
+		/* Admit a new destination only on a real non-retransmitted reply
+		 * above the cross-border threshold so local flows, SYN retransmits
+		 * and scans never pollute or evict tracked entries.
+		 */
+		if (is_bad || obs_us < PSNAT_ECMP_MIN_RTT_US) {
+			spin_unlock_bh(&bucket->lock);
+			return;
+		}
+		if (free_d >= 0) {
+			i = (unsigned int)free_d;
+		} else {
+			/* Prefer evicting cold (unwarmed) slots before hot ones. */
+			int cold_oldest = -1, warm_oldest = -1;
+
+			for (i = 0; i < PSNAT_ECMP_DST_WAYS; i++) {
+				struct psnat_ecmp_dst *s = &bucket->slots[i];
+
+				if (psnat_ecmp_dst_is_warm(s, now)) {
+					if (warm_oldest < 0 ||
+					    time_before(s->last_used,
+							bucket->slots[warm_oldest].last_used))
+						warm_oldest = (int)i;
+				} else {
+					if (cold_oldest < 0 ||
+					    time_before(s->last_used,
+							bucket->slots[cold_oldest].last_used))
+						cold_oldest = (int)i;
+				}
+			}
+			i = (unsigned int)(cold_oldest >= 0 ? cold_oldest : warm_oldest);
+		}
+		dst = &bucket->slots[i];
+		if (!dst->used)
+			atomic_inc(&ecmp->dsts_active);
+		memset(dst, 0, sizeof(*dst));
+		dst->key = *dkey;
+		dst->last_used = now;
+		dst->baseline_rtt_us = obs_us;
+		dst->used = 1;
+		psnat_ecmp_gen_bump(ecmp);
+	}
+
+	if (!is_timeout) {
+		if (!is_bad && (explored || !dst->baseline_rtt_us)) {
+			if (!dst->baseline_rtt_us) {
+				dst->baseline_rtt_us = obs_us;
+			} else if (obs_us > dst->baseline_rtt_us) {
+				/* Track upward RTT shifts (e.g. daytime load) faster. */
+				dst->baseline_rtt_us =
+					(u32)(((u64)dst->baseline_rtt_us * 3u + obs_us) >> 2);
+			} else {
+				dst->baseline_rtt_us =
+					(u32)(((u64)dst->baseline_rtt_us * 7u + obs_us) >> 3);
+			}
+			/* Hysteresis de-admission for low-RTT local dsts admitted on a spike. */
+			if (dst->baseline_rtt_us < PSNAT_ECMP_EVICT_RTT_US) {
+				memset(dst, 0, sizeof(*dst));
+				atomic_dec(&ecmp->dsts_active);
+				psnat_ecmp_gen_bump(ecmp);
+				spin_unlock_bh(&bucket->lock);
+				atomic64_inc(&pnet->stats.ecmp_samples);
+				return;
+			}
+		} else if (!explored) {
+			dst->hits++;
+		}
+	}
+
+	for (i = 0; i < PSNAT_ECMP_TOP_PORTS; i++) {
+		struct psnat_ecmp_port *p = &dst->ports[i];
+		u32 sc;
+
+		if (!p->port) {
+			if (free_p < 0)
+				free_p = (int)i;
+			continue;
+		}
+		if (time_after_eq(now, p->last_seen + PSNAT_ECMP_PORT_TTL)) {
+			memset(p, 0, sizeof(*p));
+			if (free_p < 0)
+				free_p = (int)i;
+			continue;
+		}
+		if (p->fails == 0)
+			fresh_cnt++;
+		if (p->port == port) {
+			match_p = (int)i;
+			continue;
+		}
+		sc = psnat_ecmp_port_score(p);
+		if (worst_p < 0 || sc > worst_sc) {
+			worst_p = (int)i;
+			worst_sc = sc;
+		}
+	}
+
+	if (match_p >= 0) {
+		struct psnat_ecmp_port *p = &dst->ports[match_p];
+		bool was_clean = (p->fails == 0);
+
+		if (is_bad) {
+			if (p->fails < PSNAT_ECMP_MAX_FAILS)
+				p->fails++;
+			p->last_fail = now;
+			if (was_clean && fresh_cnt > 0)
+				fresh_cnt--;
+			if (!is_timeout) {
+				p->rtt_us = (u32)(((u64)p->rtt_us + obs_us) >> 1);
+				p->last_seen = now;
+			}
+		} else {
+			p->fails >>= 1;
+			if (!was_clean && p->fails == 0)
+				fresh_cnt++;
+			if (time_after_eq(now, p->last_seen + PSNAT_ECMP_PORT_STALE_AGE))
+				p->rtt_us = obs_us;
+			else
+				p->rtt_us = (u32)(((u64)p->rtt_us + obs_us) >> 1);
+			p->last_seen = now;
+		}
+	} else if (!is_timeout) {
+		u32 new_sc = obs_us + (is_bad ? PSNAT_ECMP_FAIL_PENALTY_US : 0u);
+		int target = free_p >= 0 ? free_p :
+			     (worst_p >= 0 && new_sc < worst_sc ? worst_p : -1);
+
+		if (target >= 0) {
+			struct psnat_ecmp_port *p = &dst->ports[target];
+			bool replaced_clean = (p->port && p->fails == 0);
+
+			if (!is_bad && !replaced_clean)
+				fresh_cnt++;
+			else if (is_bad && replaced_clean && fresh_cnt > 0)
+				fresh_cnt--;
+			p->port = port;
+			p->rtt_us = obs_us;
+			p->fails = is_bad ? 1 : 0;
+			p->last_seen = now;
+			p->last_fail = is_bad ? now : 0;
+		}
+	}
+	if (fresh_cnt >= PSNAT_ECMP_MIN_PORTS)
+		dst->warmed = 1;
+	else if (fresh_cnt == 0)
+		dst->warmed = 0;
+	spin_unlock_bh(&bucket->lock);
+
+	if (!is_timeout)
+		atomic64_inc(&pnet->stats.ecmp_samples);
+}
+
+/* Returns number of preferred clean candidate ports copied (0..PSNAT_ECMP_CANDIDATES).
+ * Sets *tracked_out = true when dst is actively tracked (even if exploring).
+ */
+static noinline_for_stack unsigned int
+psnat_ecmp_pick_candidates(struct psnat_net *pnet,
+			   const struct psnat_ecmp_dst_key *dkey,
+			   const u8 *port_bits,
+			   u16 cands[PSNAT_ECMP_CANDIDATES],
+			   bool *tracked_out,
+			   bool *explore_out)
+{
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	struct psnat_ecmp_dst_bucket *bucket;
+	struct psnat_ecmp_dst *dst = NULL;
+	unsigned long now = jiffies;
+	u32 scores[PSNAT_ECMP_CANDIDATES];
+	u32 baseline_us = 0;
+	unsigned int n_cands = 0, fresh_cnt = 0, explore_denom, i;
+	bool warmed = false;
+
+	*tracked_out = false;
+	*explore_out = false;
+	if (!ecmp)
+		return 0;
+
+	bucket = &ecmp->dsts[psnat_ecmp_dst_hash(ecmp, dkey)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_ECMP_DST_WAYS; i++) {
+		struct psnat_ecmp_dst *s = &bucket->slots[i];
+
+		if (!s->used)
+			continue;
+		if (time_after_eq(now, s->last_used + PSNAT_ECMP_DST_IDLE_TTL)) {
+			memset(s, 0, sizeof(*s));
+			atomic_dec(&ecmp->dsts_active);
+			psnat_ecmp_gen_bump(ecmp);
+			continue;
+		}
+		if (!memcmp(&s->key, dkey, sizeof(*dkey))) {
+			dst = s;
+			dst->last_used = now;
+			break;
+		}
+	}
+	if (!dst) {
+		spin_unlock_bh(&bucket->lock);
+		return 0;
+	}
+
+	*tracked_out = true;
+	{
+		baseline_us = dst->baseline_rtt_us;
+
+		for (i = 0; i < PSNAT_ECMP_TOP_PORTS; i++) {
+			struct psnat_ecmp_port *p = &dst->ports[i];
+			u32 sc;
+			unsigned int pos;
+
+			if (!p->port)
+				continue;
+			if (time_after_eq(now, p->last_seen + PSNAT_ECMP_PORT_TTL)) {
+				memset(p, 0, sizeof(*p));
+				continue;
+			}
+			if (port_bits && !psnat_port_test(port_bits, p->port))
+				continue;
+			if (psnat_ecmp_port_cooling_down(p, now))
+				continue;
+			if (p->fails == 0) {
+				fresh_cnt++;
+				sc = p->rtt_us;
+			} else {
+				/* Cooldown expired: allow retry probe behind clean
+				 * peers without clearing fails until a real reply.
+				 */
+				u32 bias = (u32)p->fails * PSNAT_ECMP_TIER_SLACK_US;
+
+				sc = p->rtt_us <= U32_MAX - bias ?
+				     p->rtt_us + bias : U32_MAX;
+			}
+			if (baseline_us && sc > baseline_us)
+				continue;
+			if (n_cands < PSNAT_ECMP_CANDIDATES || sc < scores[n_cands - 1]) {
+				pos = n_cands < PSNAT_ECMP_CANDIDATES ? n_cands++ :
+				      PSNAT_ECMP_CANDIDATES - 1;
+				while (pos > 0 && sc < scores[pos - 1]) {
+					scores[pos] = scores[pos - 1];
+					cands[pos] = cands[pos - 1];
+					pos--;
+				}
+				scores[pos] = sc;
+				cands[pos] = p->port;
+			}
+		}
+		if (fresh_cnt >= PSNAT_ECMP_MIN_PORTS)
+			dst->warmed = 1;
+		else if (fresh_cnt == 0)
+			dst->warmed = 0;
+		warmed = dst->warmed != 0;
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	if ((!warmed && fresh_cnt < PSNAT_ECMP_MIN_PORTS) || n_cands == 0) {
+		*explore_out = true;
+		return 0;
+	}
+	explore_denom = fresh_cnt < PSNAT_ECMP_MIN_PORTS ?
+		PSNAT_ECMP_REFILL_EXPLORE_DENOM : PSNAT_ECMP_EXPLORE_DENOM;
+	if (get_random_u32_below(explore_denom) == 0) {
+		*explore_out = true;
+		return 0;
+	}
+
+	/* Trim known-slow ports that still sit just below baseline (common when
+	 * fast ports are a minority and baseline hovers near the slow tier):
+	 * keep only the fast half of [scores[0], baseline_us], with at least a
+	 * 5 ms floor above scores[0] so tight/jittery fast tiers stay intact.
+	 */
+	if (n_cands > 1 && baseline_us > scores[0]) {
+		u32 mid = (u32)(((u64)scores[0] + baseline_us) >> 1);
+		u32 floor = scores[0] <= U32_MAX - PSNAT_ECMP_TIER_SLACK_US ?
+			    scores[0] + PSNAT_ECMP_TIER_SLACK_US : U32_MAX;
+		u32 cap = max(mid, floor);
+
+		while (n_cands > 1 && scores[n_cands - 1] > cap)
+			n_cands--;
+	}
+
+	/* Rotate across near-best ports (within 5 ms of scores[0], up to 4)
+	 * so moderate traffic refreshes multiple fast ports instead of
+	 * starving cands[1..] to TTL expiry and concentrating TIME_WAIT.
+	 */
+	if (n_cands > 1) {
+		u32 tier_limit = scores[0] <= U32_MAX - PSNAT_ECMP_TIER_SLACK_US ?
+			scores[0] + PSNAT_ECMP_TIER_SLACK_US : U32_MAX;
+		unsigned int tier_cnt = 1;
+
+		while (tier_cnt < n_cands && tier_cnt < PSNAT_ECMP_TIER_MAX &&
+		       scores[tier_cnt] <= tier_limit)
+			tier_cnt++;
+		if (tier_cnt > 1) {
+			unsigned int rot = get_random_u32_below(tier_cnt);
+
+			if (rot > 0) {
+				u16 tmp[PSNAT_ECMP_TIER_MAX];
+
+				for (i = 0; i < tier_cnt; i++)
+					tmp[i] = cands[(i + rot) % tier_cnt];
+				for (i = 0; i < tier_cnt; i++)
+					cands[i] = tmp[i];
+			}
+		}
+	}
+	return n_cands;
+}
+
+#ifdef CONFIG_NETFILTER_INGRESS
+/* Run ahead of nftables flowtable ingress (priority 0) on both the policy
+ * device (plain IPv4) and, for ARPHRD_TUNNEL6 MAP-E tunnels, its underlying
+ * uplink device(s) (outer IPv6 + IPPROTO_IPIP 4-in-6) so forwarded UDP flows
+ * offloaded on packet 2 before the first reply arrives are still timed even
+ * when 4-in-6 tunnel flowtable acceleration bypasses the tunnel netdev.
+ *
+ * Pre-conntrack measurement covers default conntrack zone 0; non-zero zones
+ * still fall back to psnat_ecmp_in_hook() at NF_INET_PRE_ROUTING.
+ */
+static unsigned int psnat_ecmp_ingress_hook(void *priv, struct sk_buff *skb,
+					   const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	struct psnat_ecmp_table *ecmp;
+	struct iphdr _iph, *iph;
+	struct udphdr _udph, *uh;
+	struct psnat_ecmp_inflight_key ikey;
+	struct psnat_ecmp_dst_key dkey;
+	__be16 proto = skb->protocol;
+	unsigned int off = 0, ip_avail, ihl, tot_len, udp_len;
+	u64 t_syn_ns, now_ns, delta_ns;
+	u32 rtt_us;
+	bool explored = false;
+
+	ecmp = smp_load_acquire(&pnet->ecmp);
+	if (!ecmp || atomic_read(&ecmp->udp_inflight_active) == 0)
+		return NF_ACCEPT;
+
+	{
+		unsigned int vlan_depth;
+
+		for (vlan_depth = 0; vlan_depth < 2 &&
+		     (proto == htons(ETH_P_8021Q) ||
+		      proto == htons(ETH_P_8021AD)); vlan_depth++) {
+			struct vlan_hdr _vh, *vh;
+
+			vh = skb_header_pointer(skb, off, sizeof(_vh), &_vh);
+			if (!vh)
+				return NF_ACCEPT;
+			proto = vh->h_vlan_encapsulated_proto;
+			off += sizeof(_vh);
+		}
+	}
+
+	if (proto == htons(ETH_P_PPP_SES)) {
+		struct pppoe_hdr _ph, *ph;
+		__be16 _ppp_proto, *ppp_proto;
+		unsigned int plen;
+
+		ph = skb_header_pointer(skb, off, sizeof(_ph), &_ph);
+		if (!ph || ph->ver != 1 || ph->type != 1 || ph->code != 0)
+			return NF_ACCEPT;
+		plen = (unsigned int)ntohs(ph->length);
+		if (plen < sizeof(_ppp_proto) + sizeof(_iph) + sizeof(_udph))
+			return NF_ACCEPT;
+		off += sizeof(_ph);
+		ppp_proto = skb_header_pointer(skb, off, sizeof(_ppp_proto),
+					       &_ppp_proto);
+		if (!ppp_proto || *ppp_proto != htons(PPP_IP))
+			return NF_ACCEPT;
+		off += sizeof(_ppp_proto);
+		ip_avail = plen - sizeof(_ppp_proto);
+		if (off + ip_avail > skb->len)
+			return NF_ACCEPT;
+	} else if (proto == htons(ETH_P_IPV6)) {
+		struct ipv6hdr _ip6h, *ip6h;
+		unsigned int pay_len;
+
+		ip6h = skb_header_pointer(skb, off, sizeof(_ip6h), &_ip6h);
+		if (!ip6h || ip6h->version != 6 || ip6h->nexthdr != IPPROTO_IPIP)
+			return NF_ACCEPT;
+		pay_len = (unsigned int)ntohs(ip6h->payload_len);
+		off += sizeof(_ip6h);
+		if (pay_len < sizeof(_iph) + sizeof(_udph) ||
+		    off + pay_len > skb->len)
+			return NF_ACCEPT;
+		ip_avail = pay_len;
+	} else if (proto == htons(ETH_P_IP)) {
+		if (off >= skb->len)
+			return NF_ACCEPT;
+		ip_avail = skb->len - off;
+	} else {
+		return NF_ACCEPT;
+	}
+
+	iph = skb_header_pointer(skb, off, sizeof(_iph), &_iph);
+	if (!iph || iph->version != 4 || iph->ihl < 5 ||
+	    iph->protocol != IPPROTO_UDP)
+		return NF_ACCEPT;
+	/* Reject both initial (IP_MF) and non-initial (IP_OFFSET) fragments. */
+	if (iph->frag_off & htons(IP_MF | IP_OFFSET))
+		return NF_ACCEPT;
+	ihl = (unsigned int)iph->ihl * 4u;
+	tot_len = (unsigned int)ntohs(iph->tot_len);
+	if (tot_len < ihl + sizeof(_udph) || tot_len > ip_avail ||
+	    off + tot_len > skb->len)
+		return NF_ACCEPT;
+	uh = skb_header_pointer(skb, off + ihl, sizeof(_udph), &_udph);
+	if (!uh)
+		return NF_ACCEPT;
+	udp_len = (unsigned int)ntohs(uh->len);
+	if (udp_len < sizeof(_udph) || ihl + udp_len > tot_len)
+		return NF_ACCEPT;
+
+	memset(&ikey, 0, sizeof(ikey));
+	ikey.remote_ip = iph->saddr;
+	ikey.public_ip = iph->daddr;
+	ikey.remote_port = uh->source;
+	ikey.public_port = ntohs(uh->dest);
+	ikey.zone_id = 0;
+	ikey.proto = IPPROTO_UDP;
+
+	if (!psnat_ecmp_inflight_pop(ecmp, &ikey, 0, &t_syn_ns, &explored))
+		return NF_ACCEPT;
+
+	now_ns = ktime_get_ns();
+	delta_ns = now_ns > t_syn_ns ? (now_ns - t_syn_ns) : 0;
+	delta_ns = div_u64(delta_ns, NSEC_PER_USEC);
+	rtt_us = delta_ns > U32_MAX ? U32_MAX : (u32)delta_ns;
+
+	memset(&dkey, 0, sizeof(dkey));
+	dkey.remote_ip = ikey.remote_ip;
+	dkey.public_ip = ikey.public_ip;
+	dkey.remote_port = ikey.remote_port;
+	dkey.zone_id = ikey.zone_id;
+	dkey.proto = IPPROTO_UDP;
+	psnat_ecmp_record(pnet, &dkey, ikey.public_port, rtt_us, false, explored);
+
+	return NF_ACCEPT;
+}
+
+static bool psnat_ecmp_policy_matches_dev(const struct psnat_policy *pol,
+					 const struct net_device *dev)
+{
+	if (!(pol->flags & PSNAT_POLICY_F_ECMP))
+		return false;
+	if (pol->ingress_ifname[0] &&
+	    strncmp(pol->ingress_ifname, dev->name, IFNAMSIZ) == 0)
+		return true;
+	if (pol->by_ifindex)
+		return pol->ifindex == dev->ifindex;
+	return strncmp(pol->ifname, dev->name, IFNAMSIZ) == 0;
+}
+
+static bool psnat_ecmp_dev_uses_iflink_rcu(struct net *net,
+					   const struct net_device *tdev,
+					   const struct net_device *cand)
+{
+	const struct net_device *cur = tdev;
+	unsigned int hop;
+
+	for (hop = 0; hop < 2; hop++) {
+		int link = dev_get_iflink(cur);
+
+		if (link <= 0 || link == cur->ifindex)
+			return false;
+		if (link == cand->ifindex)
+			return true;
+		cur = dev_get_by_index_rcu(net, link);
+		if (!cur || cur->reg_state != NETREG_REGISTERED)
+			return false;
+	}
+	return false;
+}
+
+static bool psnat_ecmp_dev_uses_lower_rcu(struct net *net,
+					  struct net_device *tdev,
+					  const struct net_device *cand)
+{
+	if (psnat_ecmp_dev_uses_iflink_rcu(net, tdev, cand))
+		return true;
+
+	if (netif_is_bridge_master(tdev)) {
+		struct net_device *lower;
+		struct list_head *iter = &tdev->adj_list.lower;
+
+		while ((lower = netdev_next_lower_dev_rcu(tdev, &iter)) != NULL) {
+			if (lower->reg_state != NETREG_REGISTERED)
+				continue;
+			if (lower == cand ||
+			    psnat_ecmp_dev_uses_iflink_rcu(net, lower, cand))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool psnat_ecmp_dev_needs_hook_locked(struct net *net,
+					    const struct psnat_net *pnet,
+					    const struct net_device *cand,
+					    const struct net_device *ignore_dev)
+{
+	struct psnat_policy *pol;
+
+	list_for_each_entry(pol, &pnet->policies, list) {
+		struct net_device *tdev, *idev;
+		bool match = false;
+
+		if (!(pol->flags & PSNAT_POLICY_F_ECMP))
+			continue;
+		if (cand != ignore_dev && psnat_ecmp_policy_matches_dev(pol, cand))
+			return true;
+
+		rcu_read_lock();
+		tdev = pol->by_ifindex ? dev_get_by_index_rcu(net, pol->ifindex)
+				       : dev_get_by_name_rcu(net, pol->ifname);
+		if (tdev && tdev != ignore_dev &&
+		    tdev->reg_state == NETREG_REGISTERED)
+			match = psnat_ecmp_dev_uses_lower_rcu(net, tdev, cand);
+		if (!match && pol->ingress_ifname[0]) {
+			idev = dev_get_by_name_rcu(net, pol->ingress_ifname);
+			if (idev && idev != ignore_dev &&
+			    idev->reg_state == NETREG_REGISTERED)
+				match = psnat_ecmp_dev_uses_lower_rcu(net, idev, cand);
+		}
+		rcu_read_unlock();
+		if (match)
+			return true;
+	}
+	return false;
+}
+
+static void psnat_ecmp_dev_hook_attach_locked(struct net *net,
+					     struct psnat_net *pnet,
+					     struct net_device *dev)
+{
+	struct psnat_ecmp_dev_hook *dh;
+	int err;
+
+	list_for_each_entry(dh, &pnet->ecmp_dev_hooks, list) {
+		if (dh->dev == dev)
+			return;
+	}
+
+	dh = kzalloc(sizeof(*dh), GFP_KERNEL);
+	if (!dh) {
+		pr_warn_ratelimited("psnat: failed to allocate ECMP ingress hook for %s\n",
+				    dev->name);
+		return;
+	}
+
+	dh->dev = dev;
+	dh->hook.hook = psnat_ecmp_ingress_hook;
+	dh->hook.pf = NFPROTO_NETDEV;
+	dh->hook.hooknum = NF_NETDEV_INGRESS;
+	dh->hook.priority = NF_IP_PRI_FILTER - 1;
+	dh->hook.dev = dev;
+	dh->hook.priv = pnet;
+	err = nf_register_net_hook(net, &dh->hook);
+	if (err) {
+		pr_warn_ratelimited("psnat: failed to attach ECMP ingress hook on %s: %d\n",
+				    dev->name, err);
+		kfree(dh);
+		return;
+	}
+	list_add(&dh->list, &pnet->ecmp_dev_hooks);
+}
+
+static void psnat_ecmp_attach_iflink_lowers_locked(struct net *net,
+						   struct psnat_net *pnet,
+						   struct net_device *tdev)
+{
+	int cur_idx = tdev->ifindex;
+	int link = dev_get_iflink(tdev);
+	unsigned int hop;
+
+	for (hop = 0; hop < 2 && link > 0 && link != cur_idx; hop++) {
+		struct net_device *lower;
+
+		rcu_read_lock();
+		lower = dev_get_by_index_rcu(net, link);
+		if (lower && lower->reg_state == NETREG_REGISTERED)
+			dev_hold(lower);
+		else
+			lower = NULL;
+		rcu_read_unlock();
+		if (!lower)
+			break;
+		psnat_ecmp_dev_hook_attach_locked(net, pnet, lower);
+		cur_idx = lower->ifindex;
+		link = dev_get_iflink(lower);
+		dev_put(lower);
+	}
+}
+
+static void psnat_ecmp_attach_lowers_locked(struct net *net,
+					    struct psnat_net *pnet,
+					    struct net_device *tdev)
+{
+	psnat_ecmp_attach_iflink_lowers_locked(net, pnet, tdev);
+
+	if (netif_is_bridge_master(tdev)) {
+		struct net_device *stack_lowers[16];
+		struct net_device **lowers = stack_lowers;
+		struct net_device *lower;
+		struct list_head *iter;
+		unsigned int cap = ARRAY_SIZE(stack_lowers), count = 0, n = 0, i;
+
+		rcu_read_lock();
+		iter = &tdev->adj_list.lower;
+		while ((lower = netdev_next_lower_dev_rcu(tdev, &iter)) != NULL) {
+			if (lower->reg_state == NETREG_REGISTERED)
+				count++;
+		}
+		if (count <= cap) {
+			iter = &tdev->adj_list.lower;
+			while ((lower = netdev_next_lower_dev_rcu(tdev, &iter)) != NULL) {
+				if (n >= cap)
+					break;
+				if (lower->reg_state == NETREG_REGISTERED) {
+					dev_hold(lower);
+					lowers[n++] = lower;
+				}
+			}
+			rcu_read_unlock();
+		} else {
+			rcu_read_unlock();
+			cap = count + 8;
+			lowers = kmalloc_array(cap, sizeof(*lowers), GFP_KERNEL);
+			if (!lowers) {
+				pr_warn_ratelimited("psnat: failed to allocate bridge lower list for %s\n",
+						    tdev->name);
+				return;
+			}
+			rcu_read_lock();
+			iter = &tdev->adj_list.lower;
+			while ((lower = netdev_next_lower_dev_rcu(tdev, &iter)) != NULL) {
+				if (n >= cap)
+					break;
+				if (lower->reg_state == NETREG_REGISTERED) {
+					dev_hold(lower);
+					lowers[n++] = lower;
+				}
+			}
+			rcu_read_unlock();
+		}
+
+		for (i = 0; i < n; i++) {
+			psnat_ecmp_dev_hook_attach_locked(net, pnet, lowers[i]);
+			psnat_ecmp_attach_iflink_lowers_locked(net, pnet, lowers[i]);
+			dev_put(lowers[i]);
+		}
+		if (lowers != stack_lowers)
+			kfree(lowers);
+	}
+}
+
+static void psnat_ecmp_dev_hooks_detach_all_locked(struct net *net,
+						  struct psnat_net *pnet)
+{
+	struct psnat_ecmp_dev_hook *dh, *tmp;
+
+	list_for_each_entry_safe(dh, tmp, &pnet->ecmp_dev_hooks, list) {
+		nf_unregister_net_hook(net, &dh->hook);
+		list_del(&dh->list);
+		kfree_rcu(dh, rcu);
+	}
+}
+
+static void psnat_ecmp_dev_hooks_prune_locked(struct net *net,
+					     struct psnat_net *pnet,
+					     const struct net_device *ignore_dev)
+{
+	struct psnat_ecmp_dev_hook *dh, *tmp;
+
+	list_for_each_entry_safe(dh, tmp, &pnet->ecmp_dev_hooks, list) {
+		if (dh->dev == ignore_dev ||
+		    !psnat_ecmp_dev_needs_hook_locked(net, pnet, dh->dev,
+						     ignore_dev)) {
+			nf_unregister_net_hook(net, &dh->hook);
+			list_del(&dh->list);
+			kfree_rcu(dh, rcu);
+		}
+	}
+}
+
+static void psnat_ecmp_dev_hooks_sync_locked(struct net *net,
+					    struct psnat_net *pnet)
+{
+	struct psnat_policy *pol;
+
+	psnat_ecmp_dev_hooks_prune_locked(net, pnet, NULL);
+
+	list_for_each_entry(pol, &pnet->policies, list) {
+		struct net_device *dev, *idev = NULL;
+
+		if (!(pol->flags & PSNAT_POLICY_F_ECMP))
+			continue;
+		rcu_read_lock();
+		dev = pol->by_ifindex ? dev_get_by_index_rcu(net, pol->ifindex)
+				      : dev_get_by_name_rcu(net, pol->ifname);
+		if (dev && dev->reg_state == NETREG_REGISTERED)
+			dev_hold(dev);
+		else
+			dev = NULL;
+		if (pol->ingress_ifname[0]) {
+			idev = dev_get_by_name_rcu(net, pol->ingress_ifname);
+			if (idev && idev->reg_state == NETREG_REGISTERED)
+				dev_hold(idev);
+			else
+				idev = NULL;
+		}
+		rcu_read_unlock();
+		if (dev) {
+			psnat_ecmp_dev_hook_attach_locked(net, pnet, dev);
+			psnat_ecmp_attach_lowers_locked(net, pnet, dev);
+			dev_put(dev);
+		}
+		if (idev) {
+			psnat_ecmp_dev_hook_attach_locked(net, pnet, idev);
+			psnat_ecmp_attach_lowers_locked(net, pnet, idev);
+			dev_put(idev);
+		}
+	}
+}
+#else
+static inline void psnat_ecmp_dev_hooks_detach_all_locked(struct net *net,
+							 struct psnat_net *pnet)
+{
+}
+
+static inline void psnat_ecmp_dev_hooks_sync_locked(struct net *net,
+						   struct psnat_net *pnet)
+{
+}
+#endif
+
+static unsigned int psnat_ecmp_in_hook(void *priv, struct sk_buff *skb,
+				      const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	struct psnat_ecmp_table *ecmp;
+	struct iphdr *iph;
+	struct nf_conn *ct;
+	enum ip_conntrack_info ctinfo;
+	const struct nf_conntrack_tuple *rtup;
+	struct psnat_ecmp_inflight_key ikey;
+	struct psnat_ecmp_dst_key dkey;
+	u64 t_syn_ns, now_ns, delta_ns;
+	u32 rtt_us;
+	bool explored = false;
+	u8 proto;
+
+	if (!state->in || skb->protocol != htons(ETH_P_IP))
+		return NF_ACCEPT;
+	ecmp = smp_load_acquire(&pnet->ecmp);
+	if (!ecmp || atomic_read(&ecmp->inflight_active) == 0)
+		return NF_ACCEPT;
+	if (!pskb_may_pull(skb, sizeof(*iph)))
+		return NF_ACCEPT;
+	iph = ip_hdr(skb);
+	if (iph->ihl < 5)
+		return NF_ACCEPT;
+
+	proto = iph->protocol;
+	if (proto == IPPROTO_TCP) {
+		struct tcphdr _tcph, *th;
+
+		th = skb_header_pointer(skb, iph->ihl * 4, sizeof(_tcph), &_tcph);
+		if (!th || !th->syn || !th->ack || th->rst)
+			return NF_ACCEPT;
+	} else if (proto == IPPROTO_UDP) {
+		struct udphdr _udph, *uh;
+
+		uh = skb_header_pointer(skb, iph->ihl * 4, sizeof(_udph), &_udph);
+		if (!uh)
+			return NF_ACCEPT;
+	} else {
+		return NF_ACCEPT;
+	}
+
+	ct = nf_ct_get(skb, &ctinfo);
+	if (!ct || nf_ct_l3num(ct) != NFPROTO_IPV4 ||
+	    CTINFO2DIR(ctinfo) != IP_CT_DIR_REPLY)
+		return NF_ACCEPT;
+	/* Established UDP streams set IPS_ASSURED only on packets after the
+	 * first reply (nf_conntrack_in sets IPS_SEEN_REPLY after proto handler),
+	 * so bulk UDP data bypasses the inflight hash lookup.
+	 */
+	if (proto == IPPROTO_UDP && test_bit(IPS_ASSURED_BIT, &ct->status))
+		return NF_ACCEPT;
+
+	rtup = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	memset(&ikey, 0, sizeof(ikey));
+	ikey.remote_ip = rtup->src.u3.ip;
+	ikey.public_ip = rtup->dst.u3.ip;
+	ikey.remote_port = rtup->src.u.all;
+	ikey.public_port = ntohs(rtup->dst.u.all);
+	ikey.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
+	ikey.proto = proto;
+
+	if (!psnat_ecmp_inflight_pop(ecmp, &ikey, (unsigned long)ct, &t_syn_ns,
+				    &explored))
+		return NF_ACCEPT;
+
+	now_ns = ktime_get_ns();
+	delta_ns = now_ns > t_syn_ns ? (now_ns - t_syn_ns) : 0;
+	delta_ns = div_u64(delta_ns, NSEC_PER_USEC);
+	rtt_us = delta_ns > U32_MAX ? U32_MAX : (u32)delta_ns;
+
+	memset(&dkey, 0, sizeof(dkey));
+	dkey.remote_ip = ikey.remote_ip;
+	dkey.public_ip = ikey.public_ip;
+	dkey.remote_port = ikey.remote_port;
+	dkey.zone_id = ikey.zone_id;
+	dkey.proto = proto;
+	psnat_ecmp_record(pnet, &dkey, ikey.public_port, rtt_us, false, explored);
+
+	return NF_ACCEPT;
+}
+
+static void psnat_ecmp_sweep(struct psnat_net *pnet, struct psnat_ecmp_table *ecmp)
+{
+	struct {
+		struct psnat_ecmp_dst_key dkey;
+		u16 port;
+		bool explored;
+	} timed_out[PSNAT_ECMP_INFLIGHT_WAYS];
+	unsigned long now = jiffies;
+	unsigned int b, i, n_to;
+
+	for (b = 0; b < PSNAT_ECMP_INFLIGHT_BUCKETS; b++) {
+		struct psnat_ecmp_inflight_bucket *bucket = &ecmp->inflight[b];
+
+		n_to = 0;
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_ECMP_INFLIGHT_WAYS; i++) {
+			struct psnat_ecmp_inflight_slot *s = &bucket->slots[i];
+
+			if (!s->used)
+				continue;
+			if (time_after_eq(now, s->born + PSNAT_ECMP_INFLIGHT_TIMEOUT)) {
+				memset(&timed_out[n_to].dkey, 0,
+				       sizeof(timed_out[n_to].dkey));
+				timed_out[n_to].dkey.remote_ip = s->key.remote_ip;
+				timed_out[n_to].dkey.public_ip = s->key.public_ip;
+				timed_out[n_to].dkey.remote_port = s->key.remote_port;
+				timed_out[n_to].dkey.zone_id = s->key.zone_id;
+				timed_out[n_to].dkey.proto = s->key.proto;
+				timed_out[n_to].port = s->key.public_port;
+				timed_out[n_to].explored = s->explored != 0;
+				n_to++;
+				psnat_ecmp_inflight_slot_clear(ecmp, s);
+			}
+		}
+		spin_unlock_bh(&bucket->lock);
+
+		for (i = 0; i < n_to; i++) {
+			atomic64_inc(&pnet->stats.ecmp_timeouts);
+			psnat_ecmp_record(pnet, &timed_out[i].dkey,
+					 timed_out[i].port, 0, true,
+					 timed_out[i].explored);
+		}
+	}
+
+	for (b = 0; b < PSNAT_ECMP_DST_BUCKETS; b++) {
+		struct psnat_ecmp_dst_bucket *bucket = &ecmp->dsts[b];
+
+		spin_lock_bh(&bucket->lock);
+		for (i = 0; i < PSNAT_ECMP_DST_WAYS; i++) {
+			struct psnat_ecmp_dst *s = &bucket->slots[i];
+
+			if (!s->used)
+				continue;
+			if (time_after_eq(now, s->last_used + PSNAT_ECMP_DST_IDLE_TTL)) {
+				memset(s, 0, sizeof(*s));
+				atomic_dec(&ecmp->dsts_active);
+				psnat_ecmp_gen_bump(ecmp);
+			}
+		}
+		spin_unlock_bh(&bucket->lock);
+	}
+}
+
+static void psnat_maybe_disable_ecmp_locked(struct net *net,
+					   struct psnat_net *pnet)
+{
+	struct psnat_policy *pol;
+	bool unhooked = false;
+
+	list_for_each_entry(pol, &pnet->policies, list) {
+		if (pol->flags & PSNAT_POLICY_F_ECMP)
+			return;
+	}
+
+	psnat_ecmp_dev_hooks_detach_all_locked(net, pnet);
+	if (pnet->ecmp_hook_registered) {
+		nf_unregister_net_hook(net, &pnet->ecmp_hook);
+		WRITE_ONCE(pnet->ecmp_hook_registered, false);
+		unhooked = true;
+	}
+	if (pnet->ecmp) {
+		if (pnet->hook_registered || unhooked)
+			synchronize_rcu();
+		psnat_ecmp_table_drain(pnet);
+	}
+}
+
+static int psnat_ensure_ecmp_locked(struct net *net, struct psnat_net *pnet)
+{
+	int err;
+
+	if (!pnet->ecmp) {
+		struct psnat_ecmp_table *ecmp = psnat_ecmp_table_alloc();
+
+		if (!ecmp)
+			return -ENOMEM;
+		smp_store_release(&pnet->ecmp, ecmp);
+	}
+
+	if (pnet->ecmp_hook_registered)
+		return 0;
+
+	err = nf_register_net_hook(net, &pnet->ecmp_hook);
+	if (err)
+		return err;
+
+	WRITE_ONCE(pnet->ecmp_hook_registered, true);
+	return 0;
+}
+
+static struct psnat_policy *psnat_policy_match_dev_rcu(const struct psnat_net *pnet,
+						       const struct net_device *dev);
+
+/* Reverse translations are independent of the evictable EIM hint cache.
+ * Each public endpoint has one owner. The conntrack entries using it, in either
+ * direction, keep it alive.
+ */
+static bool psnat_eif_flow_dead(const struct psnat_eif_flow *flow)
+{
+	struct nf_conn *ct = flow->ct;
+
+	return psnat_eim_anchor_dead(ct, flow->born, jiffies) ||
+	       (nf_ct_is_confirmed(ct) && nf_ct_is_expired(ct) &&
+		!test_bit(IPS_OFFLOAD_BIT, &ct->status));
+}
+
+/* An inbound flow counts only once the internal host has answered it, so a
+ * remote sender alone cannot hold a mapping open (RFC 4787 REQ-6).
+ */
+static bool psnat_eif_flow_live(const struct psnat_eif_flow *flow)
+{
+	return !psnat_eif_flow_dead(flow) &&
+	       (!flow->inbound ||
+		test_bit(IPS_SEEN_REPLY_BIT, &flow->ct->status));
+}
+
+static bool psnat_eif_map_live(const struct psnat_eif_map *map, bool confirmed)
+{
+	const struct psnat_eif_flow *flow;
+
+	hlist_for_each_entry(flow, &map->flows, node) {
+		if (psnat_eif_flow_live(flow) &&
+		    (!confirmed || nf_ct_is_confirmed(flow->ct)))
+			return true;
+	}
+	return false;
+}
+
+static void psnat_eif_unlink_flow(struct psnat_eim_table *table,
+				  struct psnat_eif_map *map,
+				  struct psnat_eif_flow *flow,
+				  struct hlist_head *retired)
+{
+	hlist_del(&flow->node);
+	hlist_add_head(&flow->node, retired);
+	map->n_flows--;
+	atomic_dec(&table->eif_flows);
+}
+
+static void psnat_eif_free_map(struct psnat_eim_table *table,
+			       struct psnat_eif_map *map,
+			       struct hlist_head *retired)
+{
+	struct psnat_eif_flow *flow;
+	struct hlist_node *tmp;
+
+	hlist_for_each_entry_safe(flow, tmp, &map->flows, node)
+		psnat_eif_unlink_flow(table, map, flow, retired);
+	hlist_del(&map->node);
+	atomic_dec(&table->eif_maps);
+	kfree(map);
+}
+
+/* Drop conntrack references outside the bucket lock. */
+static void psnat_eif_put_retired(struct hlist_head *retired)
+{
+	struct psnat_eif_flow *flow;
+	struct hlist_node *tmp;
+
+	hlist_for_each_entry_safe(flow, tmp, retired, node) {
+		nf_ct_put(flow->ct);
+		kfree(flow);
+	}
+}
+
+/* Inbound flows do not anchor the EIM slot. Without this, an endpoint that only
+ * has inbound flows left would get another port for its next outbound flow.
+ */
+static void psnat_eif_keep_binding(struct psnat_eim_table *table,
+				   const struct psnat_eif_map *map)
+{
+	struct psnat_eim_key key;
+
+	memset(&key, 0, sizeof(key));
+	key.src_ip = map->src_ip;
+	key.public_ip = map->public_ip;
+	key.src_port = map->src_port;
+	key.zone_id = map->src_zone_id;
+	key.proto = IPPROTO_UDP;
+	psnat_eim_touch(table, &key, ntohs(map->public_port));
+}
+
+/* Reap dead mappings or, with drain, remove those of ip (0 = every address). */
+static void psnat_eif_sweep(struct psnat_eim_table *table, bool drain, __be32 ip)
+{
+	unsigned int i;
+
+	if (!atomic_read(&table->eif_maps))
+		return;
+	for (i = 0; i < PSNAT_EIF_BUCKETS; i++) {
+		struct psnat_eif_bucket *bucket = &table->reverse[i];
+		struct psnat_eif_flow *flow;
+		struct psnat_eif_map *map;
+		struct hlist_node *next, *tmp;
+		HLIST_HEAD(retired);
+
+		spin_lock_bh(&bucket->lock);
+		hlist_for_each_entry_safe(map, next, &bucket->maps, node) {
+			bool inbound = false;
+
+			if (drain) {
+				if (!ip || map->public_ip == ip)
+					psnat_eif_free_map(table, map, &retired);
+				continue;
+			}
+			hlist_for_each_entry_safe(flow, tmp, &map->flows, node) {
+				if (psnat_eif_flow_dead(flow))
+					psnat_eif_unlink_flow(table, map, flow,
+							      &retired);
+				else
+					inbound |= flow->inbound;
+			}
+			if (!psnat_eif_map_live(map, false))
+				psnat_eif_free_map(table, map, &retired);
+			else if (inbound)
+				psnat_eif_keep_binding(table, map);
+		}
+		spin_unlock_bh(&bucket->lock);
+		psnat_eif_put_retired(&retired);
+	}
+}
+
+static struct psnat_eif_bucket *psnat_eif_bucket(struct psnat_eim_table *table,
+						 __be32 addr, __be16 port)
+{
+	u32 hash = jhash_2words((__force u32)addr, (__force u16)port, table->hash_seed);
+
+	return &table->reverse[hash % PSNAT_EIF_BUCKETS];
+}
+
+static struct psnat_eif_map *psnat_eif_find_locked(struct psnat_eif_bucket *bucket,
+						   __be32 addr, __be16 port, u16 zone)
+{
+	struct psnat_eif_map *map;
+
+	hlist_for_each_entry(map, &bucket->maps, node) {
+		if (map->public_ip == addr && map->public_port == port &&
+		    map->zone_id == zone)
+			return map;
+	}
+	return NULL;
+}
+
+/* Internal hosts in different zones may use the same address and port. */
+static bool psnat_eif_owns(const struct psnat_eif_map *map, const struct nf_conn *ct)
+{
+	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+
+	return map->src_ip == orig->src.u3.ip &&
+	       map->src_port == orig->src.u.udp.port &&
+	       map->src_zone_id == nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
+}
+
+/* The socket on this router that would receive the datagram, if any. Caller
+ * holds the RCU read lock.
+ */
+static struct sock *psnat_udp_local(struct net *net, __be32 saddr, __be16 sport,
+				    __be32 daddr, __be16 dport, int dif)
+{
+	return __udp4_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
+				 net->ipv4.udp_table, NULL);
+}
+
+/* True if sk was created in a cgroup the policy lists, or below one. Paths are
+ * compared because procd removes the cgroup of a stopped service, so an ID
+ * would no longer match after a restart.
+ */
+static noinline_for_stack bool psnat_eif_sk_allowed(const struct psnat_policy *pol,
+						    struct sock *sk)
+{
+#ifdef CONFIG_SOCK_CGROUP_DATA
+	const char *entry = pol->eif_cgroups;
+	/* A slash, the longest entry, the character that follows it and the NUL.
+	 * So a path that is cut off still compares correctly.
+	 */
+	char path[PSNAT_EIF_CGROUPS_LEN + 2];
+	int ret;
+
+	if (!*entry || !sk_fullsock(sk))
+		return false;
+	ret = cgroup_path(sock_cgroup_ptr(&sk->sk_cgrp_data), path, sizeof(path));
+	if (ret < 0)
+		return false;
+	while (*entry) {
+		size_t len = strcspn(entry, ",");
+
+		/* path starts with a slash, entries do not. */
+		if (!strncmp(path + 1, entry, len) &&
+		    (!path[len + 1] || path[len + 1] == '/'))
+			return true;
+		entry += len;
+		if (*entry)
+			entry++;
+	}
+#endif
+	return false;
+}
+
+/* True if sk is the socket that opened the mapping and its service is still on
+ * the list. The next socket on the same port has another cookie.
+ */
+static bool psnat_eif_sk_owns(const struct psnat_policy *pol, struct sock *sk,
+			      const __u32 *cookie)
+{
+	return !sock_diag_check_cookie(sk, cookie) && psnat_eif_sk_allowed(pol, sk);
+}
+
+/* The socket of a locally generated flow that may open a reverse mapping.
+ * A connected socket never receives from another peer. A plain DNS query is
+ * protected by its port being reachable for the server only, so it opens none.
+ * sk is the sender of this packet. In a tunnel, skb->sk is still the socket
+ * that sent the inner packet.
+ */
+static struct sock *psnat_eif_local_owner(const struct psnat_policy *pol,
+					  const struct net *net,
+					  struct sock *sk,
+					  const struct nf_conn *ct)
+{
+	if (!pol->eif_cgroups[0] || !sk || !net_eq(sock_net(sk), net) ||
+	    READ_ONCE(sk->sk_state) == TCP_ESTABLISHED ||
+	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.udp.port == htons(53) ||
+	    !psnat_eif_sk_allowed(pol, sk))
+		return NULL;
+	return sk;
+}
+
+/* In contrast with ordinary SNAT, the remote endpoint cannot disambiguate two
+ * owners of a public UDP endpoint. Those are internal hosts and router sockets.
+ * reply is the reply tuple a flow using the port would get. A router socket may
+ * keep its own port, own is that socket or NULL for a forwarded flow.
+ */
+static bool psnat_eif_port_busy(struct psnat_eim_table *table, const struct nf_conn *ct,
+				const struct nf_conntrack_tuple *reply, u16 zone,
+				int ifindex, const struct sock *own_sk)
+{
+	__be32 addr = reply->dst.u3.ip;
+	__be16 port = reply->dst.u.udp.port;
+	struct psnat_eif_bucket *bucket = psnat_eif_bucket(table, addr, port);
+	const struct psnat_eif_map *map;
+	const struct sock *sk;
+	bool live, own = false;
+
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, addr, port, zone);
+	live = map && psnat_eif_map_live(map, false);
+	if (live)
+		own = psnat_eif_owns(map, ct);
+	spin_unlock_bh(&bucket->lock);
+	if (live)
+		return !own;
+	sk = psnat_udp_local(nf_ct_net(ct), reply->src.u3.ip, reply->src.u.udp.port,
+			     addr, port, ifindex);
+	return sk && sk != own_sk;
+}
+
+/* Best effort: a full table only makes the mapping lifetime less exact.
+ * Remote hosts can create inbound flows, so those may use half of the table.
+ */
+static bool psnat_eif_track_locked(struct psnat_eim_table *table,
+				   struct psnat_eif_map *map, struct nf_conn *ct,
+				   bool inbound, struct hlist_head *retired)
+{
+	struct psnat_eif_flow *flow;
+
+	if (map->n_flows >= PSNAT_EIF_MAP_FLOWS) {
+		hlist_for_each_entry(flow, &map->flows, node) {
+			if (!psnat_eif_flow_live(flow))
+				break;
+		}
+		if (!flow)
+			return false;
+		psnat_eif_unlink_flow(table, map, flow, retired);
+	}
+	if (inbound && atomic_read(&table->eif_flows) >= PSNAT_EIF_FLOWS / 2)
+		return false;
+	if (!atomic_add_unless(&table->eif_flows, 1, PSNAT_EIF_FLOWS))
+		return false;
+	flow = kmalloc(sizeof(*flow), GFP_ATOMIC);
+	if (!flow) {
+		atomic_dec(&table->eif_flows);
+		return false;
+	}
+	nf_conntrack_get(&ct->ct_general);
+	flow->ct = ct;
+	flow->born = jiffies;
+	flow->inbound = inbound;
+	hlist_add_head(&flow->node, &map->flows);
+	map->n_flows++;
+	return true;
+}
+
+/* Open the reverse mapping of a translated outbound flow. When the port belongs
+ * to another endpoint or the table is full, the flow stays ordinary SNAT.
+ * sk is the router socket that sends it, or NULL for a forwarded flow.
+ */
+static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
+			      const struct psnat_policy *pol, int ifindex, u16 zone,
+			      struct sock *sk)
+{
+	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	const struct nf_conntrack_tuple *reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	__be32 addr = reply->dst.u3.ip;
+	__be16 port = reply->dst.u.udp.port;
+	struct psnat_eif_bucket *bucket = psnat_eif_bucket(table, addr, port);
+	struct psnat_eif_map *map;
+	HLIST_HEAD(retired);
+
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, addr, port, zone);
+	if (map && !psnat_eif_owns(map, ct)) {
+		if (psnat_eif_map_live(map, false))
+			goto out;
+		psnat_eif_free_map(table, map, &retired);
+		map = NULL;
+	}
+	if (!map) {
+		if (!atomic_add_unless(&table->eif_maps, 1, PSNAT_EIF_MAPS))
+			goto out;
+		map = kzalloc(sizeof(*map), GFP_ATOMIC);
+		if (!map) {
+			atomic_dec(&table->eif_maps);
+			goto out;
+		}
+		map->public_ip = addr;
+		map->public_port = port;
+		map->zone_id = zone;
+		map->src_ip = orig->src.u3.ip;
+		map->src_port = orig->src.u.udp.port;
+		map->src_zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
+		hlist_add_head(&map->node, &bucket->maps);
+	}
+	map->policy_id = pol->id;
+	map->ifindex = ifindex;
+	if (sk)
+		sock_diag_save_cookie(sk, map->owner_cookie);
+	else
+		memset(map->owner_cookie, 0, sizeof(map->owner_cookie));
+	if (!psnat_eif_track_locked(table, map, ct, false, &retired) &&
+	    hlist_empty(&map->flows))
+		psnat_eif_free_map(table, map, &retired);
+out:
+	spin_unlock_bh(&bucket->lock);
+	psnat_eif_put_retired(&retired);
+}
+
+/* Reserved by the fw4 rules shipped in the psnat package. */
+#define PSNAT_EIF_LABEL 127
+
+static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
+				    const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	const struct psnat_policy *pol;
+	const struct nf_conntrack_tuple *tuple;
+	struct psnat_eif_bucket *bucket;
+	struct psnat_eif_map *map;
+	struct nf_nat_range2 range = { 0 };
+	enum ip_conntrack_info info;
+	struct nf_conn *ct = nf_ct_get(skb, &info);
+	HLIST_HEAD(retired);
+	struct sock *sk;
+	__u32 cookie[2] = { 0 };
+	bool local;
+	u16 zone;
+
+	if (!state->in || !ct || info != IP_CT_NEW || nf_ct_protonum(ct) != IPPROTO_UDP ||
+	    nf_ct_is_confirmed(ct) || nf_nat_initialized(ct, NF_NAT_MANIP_DST))
+		return NF_ACCEPT;
+	pol = psnat_policy_match_dev_rcu(pnet, state->in);
+	if (!pol || !(pol->flags & PSNAT_POLICY_F_EIF_UDP))
+		return NF_ACCEPT;
+
+	tuple = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	zone = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
+	bucket = psnat_eif_bucket(pnet->eim, tuple->dst.u3.ip, tuple->dst.u.udp.port);
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, tuple->dst.u3.ip, tuple->dst.u.udp.port, zone);
+	/* A packet can reserve a port before confirmation but cannot open it yet. */
+	if (map && map->policy_id == pol->id && map->ifindex == state->in->ifindex &&
+	    psnat_eif_map_live(map, true)) {
+		range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
+		range.min_addr.ip = range.max_addr.ip = map->src_ip;
+		range.min_proto.udp.port = range.max_proto.udp.port = map->src_port;
+		memcpy(cookie, map->owner_cookie, sizeof(cookie));
+	}
+	spin_unlock_bh(&bucket->lock);
+	if (!range.flags)
+		return NF_ACCEPT;
+	local = cookie[0] || cookie[1];
+	sk = psnat_udp_local(state->net, tuple->src.u3.ip, tuple->src.u.udp.port,
+			     tuple->dst.u3.ip, tuple->dst.u.udp.port,
+			     state->in->ifindex);
+	if (sk) {
+		/* A service opened after the mapping keeps its own traffic. The
+		 * owner of the mapping needs no translation on its own port.
+		 */
+		if (!local || range.min_proto.udp.port != tuple->dst.u.udp.port ||
+		    !psnat_eif_sk_owns(pol, sk, cookie))
+			return NF_ACCEPT;
+	} else {
+		/* Another socket may have taken over the port since. */
+		if (local) {
+			sk = psnat_udp_local(state->net, tuple->src.u3.ip,
+					     tuple->src.u.udp.port,
+					     range.min_addr.ip,
+					     range.min_proto.udp.port,
+					     state->in->ifindex);
+			if (!sk || !psnat_eif_sk_owns(pol, sk, cookie))
+				return NF_ACCEPT;
+		}
+		if (nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST) != NF_ACCEPT)
+			return NF_DROP;
+	}
+#ifdef CONFIG_NF_CONNTRACK_LABELS
+	if (local || (ct->status & IPS_DST_NAT)) {
+		struct nf_conn_labels *labels = nf_ct_labels_find(ct);
+
+		/* Only extend unconfirmed EIF flows. NAT setup may move ct->ext. */
+		if (!labels)
+			labels = nf_ct_ext_add(ct, NF_CT_EXT_LABELS, GFP_ATOMIC);
+		if (!labels)
+			return NF_DROP;
+		set_bit(PSNAT_EIF_LABEL, labels->bits);
+	}
+#endif
+
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, tuple->dst.u3.ip, tuple->dst.u.udp.port, zone);
+	if (map && map->src_ip == range.min_addr.ip &&
+	    map->src_port == range.min_proto.udp.port)
+		psnat_eif_track_locked(pnet->eim, map, ct, true, &retired);
+	spin_unlock_bh(&bucket->lock);
+	psnat_eif_put_retired(&retired);
+	return NF_ACCEPT;
+}
+
+/* psnat_eif_dnat() sees only the first packet of a flow. After that, the entry
+ * alone would let the remote host reach whatever uses the port next, for as long
+ * as it keeps sending. So check every later packet for a router service again,
+ * and drop the entry if the service is gone. The next packet then starts over
+ * and is up to the firewall.
+ */
+static unsigned int psnat_eif_local_in(void *priv, struct sk_buff *skb,
+				       const struct nf_hook_state *state)
+{
+#ifdef CONFIG_NF_CONNTRACK_LABELS
+	struct psnat_net *pnet = priv;
+	const struct nf_conntrack_tuple *orig, *reply;
+	const struct psnat_policy *pol;
+	const struct nf_conn_labels *labels;
+	const struct psnat_eif_map *map;
+	struct psnat_eif_bucket *bucket;
+	enum ip_conntrack_info info;
+	struct nf_conn *ct = nf_ct_get(skb, &info);
+	struct sock *sk;
+	bool ok;
+
+	if (!ct || (info != IP_CT_NEW && info != IP_CT_ESTABLISHED) ||
+	    nf_ct_protonum(ct) != IPPROTO_UDP || !nf_ct_is_confirmed(ct) ||
+	    !READ_ONCE(pnet->eif_used))
+		return NF_ACCEPT;
+	labels = nf_ct_labels_find(ct);
+	if (!labels || !test_bit(PSNAT_EIF_LABEL, labels->bits))
+		return NF_ACCEPT;
+
+	orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	pol = psnat_policy_match_dev_rcu(pnet, state->in);
+	if (!pol || !(pol->flags & PSNAT_POLICY_F_EIF_UDP))
+		goto drop;
+	sk = psnat_udp_local(state->net, orig->src.u3.ip, orig->src.u.udp.port,
+			     reply->src.u3.ip, reply->src.u.udp.port,
+			     state->in->ifindex);
+	if (!sk || !psnat_eif_sk_allowed(pol, sk))
+		goto drop;
+
+	bucket = psnat_eif_bucket(pnet->eim, orig->dst.u3.ip, orig->dst.u.udp.port);
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, orig->dst.u3.ip, orig->dst.u.udp.port,
+				    nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL));
+	/* A mapping tracks a limited number of flows and may end before the last
+	 * one. A flow the service has answered then goes on like any other.
+	 */
+	if (map && psnat_eif_map_live(map, true))
+		ok = !sock_diag_check_cookie(sk, map->owner_cookie);
+	else
+		ok = test_bit(IPS_SEEN_REPLY_BIT, &ct->status);
+	spin_unlock_bh(&bucket->lock);
+	if (ok)
+		return NF_ACCEPT;
+drop:
+	nf_ct_kill(ct);
+	return NF_DROP;
+#else
+	return NF_ACCEPT;
+#endif
+}
+
+/* psnat_hook() sees only the first packet of a flow, too. A service that restarts
+ * on the same port may continue flows that conntrack still knows, so hand the
+ * mapping to its new socket here.
+ */
+static unsigned int psnat_eif_local_out(void *priv, struct sk_buff *skb,
+					const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	const struct nf_conntrack_tuple *reply;
+	const struct psnat_policy *pol;
+	struct psnat_eif_bucket *bucket;
+	struct psnat_eif_map *map;
+	enum ip_conntrack_info info;
+	struct sock *sk = state->sk;
+	struct nf_conn *ct;
+
+	if (!sk || !READ_ONCE(pnet->eif_used))
+		return NF_ACCEPT;
+	ct = nf_ct_get(skb, &info);
+	if (!ct || (info != IP_CT_NEW && info != IP_CT_ESTABLISHED) ||
+	    nf_ct_protonum(ct) != IPPROTO_UDP || !nf_ct_is_confirmed(ct))
+		return NF_ACCEPT;
+	pol = psnat_policy_match_dev_rcu(pnet, state->out);
+	if (!pol || !pol->eif_cgroups[0])
+		return NF_ACCEPT;
+
+	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	bucket = psnat_eif_bucket(pnet->eim, reply->dst.u3.ip, reply->dst.u.udp.port);
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, reply->dst.u3.ip, reply->dst.u.udp.port,
+				    nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY));
+	if (map && psnat_eif_owns(map, ct) &&
+	    sock_diag_check_cookie(sk, map->owner_cookie) &&
+	    psnat_eif_local_owner(pol, state->net, sk, ct))
+		sock_diag_save_cookie(sk, map->owner_cookie);
+	spin_unlock_bh(&bucket->lock);
+	return NF_ACCEPT;
+}
+
+#ifdef CONFIG_NF_CONNTRACK_LABELS
+static int psnat_eif_inbound_to(struct nf_conn *ct, void *data)
+{
+	const __be32 *ip = data;
+	struct nf_conn_labels *labels;
+
+	if (nf_ct_l3num(ct) != NFPROTO_IPV4 || nf_ct_protonum(ct) != IPPROTO_UDP ||
+	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u3.ip != *ip)
+		return 0;
+	labels = nf_ct_labels_find(ct);
+	return labels && test_bit(PSNAT_EIF_LABEL, labels->bits);
+}
+#endif
+
+/* nf_nat_masquerade only retires flows with masq_index set, which outbound
+ * translations have. Without this, an internal host that keeps answering an
+ * inbound flow would send from the lost address for as long as it transmits.
+ */
+static void psnat_eif_flush_ip(struct net *net, struct psnat_net *pnet, __be32 ip)
+{
+	struct psnat_eim_table *table = smp_load_acquire(&pnet->eim);
+
+	if (!table || !ip || !READ_ONCE(pnet->eif_used))
+		return;
+	psnat_eif_sweep(table, true, ip);
+#ifdef CONFIG_NF_CONNTRACK_LABELS
+	{
+		struct nf_ct_iter_data iter = { .net = net, .data = &ip };
+
+		nf_ct_iterate_cleanup_net(psnat_eif_inbound_to, &iter);
+	}
+#endif
+}
+
+static void psnat_claim_reaper(struct work_struct *work)
+{
+	struct psnat_net *pnet = container_of(work, struct psnat_net, reaper.work);
+	struct psnat_claim_table *claims = smp_load_acquire(&pnet->claims);
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	unsigned int b, reaped = 0;
+
+	if (claims) {
+		for (b = 0; b < PSNAT_CLAIM_BUCKETS; b++)
+			reaped += psnat_claim_sweep_bucket(claims,
+							  &claims->buckets[b],
+							  false);
+		if (reaped)
+			atomic64_add(reaped, &pnet->stats.claims_reaped);
+	}
+
+	if (eim) {
+		psnat_eif_sweep(eim, false, 0);
+		for (b = 0; b < PSNAT_EIM_BUCKETS; b++)
+			psnat_eim_sweep_bucket(eim, &eim->buckets[b], false);
+	}
+
+	if (ecmp)
+		psnat_ecmp_sweep(pnet, ecmp);
+
+	if (!READ_ONCE(pnet->reap_stop) &&
+	    ((claims && atomic_read(&claims->active) > 0) ||
+	     (eim && (atomic_read(&eim->active) || atomic_read(&eim->eif_maps))) ||
+	     (ecmp && (atomic_read(&ecmp->inflight_active) > 0 ||
+		       atomic_read(&ecmp->dsts_active) > 0))))
+		schedule_delayed_work(&pnet->reaper, PSNAT_CLAIM_REAP_INTERVAL);
+}
+
+static int psnat_claim_acquire(struct psnat_net *pnet,
+			      const struct psnat_claim_key *key,
+			      struct nf_conn *ct)
+{
+	struct psnat_claim_table *claims = smp_load_acquire(&pnet->claims);
+	struct nf_conn *to_put[PSNAT_CLAIM_WAYS];
+	struct psnat_claim_bucket *bucket;
+	unsigned int n_put = 0, i;
+	int free_idx = -1;
+	bool conflict = false;
+
+	if (unlikely(!claims))
+		return -ENOSPC;
+
+	bucket = &claims->buckets[psnat_claim_hash(claims, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_CLAIM_WAYS; i++) {
+		struct psnat_claim_slot *slot = &bucket->slots[i];
+
+		if (!slot->ct) {
+			if (free_idx < 0)
+				free_idx = (int)i;
+			continue;
+		}
+		if (psnat_claim_slot_stale(slot)) {
+			to_put[n_put++] = slot->ct;
+			slot->ct = NULL;
+			atomic_dec(&claims->active);
+			if (free_idx < 0)
+				free_idx = (int)i;
+			continue;
+		}
+		if (!memcmp(&slot->key, key, sizeof(*key))) {
+			conflict = true;
+			break;
+		}
+	}
+
+	if (!conflict && free_idx >= 0) {
+		struct psnat_claim_slot *slot = &bucket->slots[free_idx];
+
+		nf_conntrack_get(&ct->ct_general);
+		slot->key = *key;
+		slot->ct = ct;
+		atomic_inc(&claims->active);
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+	if (n_put)
+		atomic64_add(n_put, &pnet->stats.claims_reaped);
+
+	if (conflict) {
+		atomic64_inc(&pnet->stats.pending_hits);
+		return -EEXIST;
+	}
+
+	/* Never select an unprotected tuple. Try the next candidate instead. */
+	if (free_idx < 0) {
+		atomic64_inc(&pnet->stats.claim_overflow);
+		return -ENOSPC;
+	}
+
+	if (!READ_ONCE(pnet->reap_stop) && !delayed_work_pending(&pnet->reaper))
+		schedule_delayed_work(&pnet->reaper, PSNAT_CLAIM_REAP_INTERVAL);
+
+	return 0;
+}
+
+static void psnat_claim_release(struct psnat_net *pnet,
+			       const struct psnat_claim_key *key,
+			       struct nf_conn *ct)
+{
+	struct psnat_claim_table *claims = smp_load_acquire(&pnet->claims);
+	struct psnat_claim_bucket *bucket;
+	struct nf_conn *to_put = NULL;
+	unsigned int i;
+
+	if (!claims)
+		return;
+
+	bucket = &claims->buckets[psnat_claim_hash(claims, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < PSNAT_CLAIM_WAYS; i++) {
+		struct psnat_claim_slot *slot = &bucket->slots[i];
+
+		if (slot->ct == ct && !memcmp(&slot->key, key, sizeof(*key))) {
+			to_put = slot->ct;
+			slot->ct = NULL;
+			atomic_dec(&claims->active);
+			break;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	if (to_put)
+		nf_ct_put(to_put);
+}
+
+enum psnat_eim_filter {
+	PSNAT_EIM_ANY = 0,
+	PSNAT_EIM_FREE_ONLY,
+	PSNAT_EIM_USED_ONLY,
+};
+
+struct psnat_candidate_ctx {
+	struct psnat_net *pnet;
+	const struct psnat_policy *pol;
+	struct nf_conn *ct;
+	struct psnat_eim_table *eim;
+	struct nf_conntrack_tuple reply;
+	struct psnat_claim_key claimed_key;
+	__be32 public_ip;
+	u16 zone_id;
+	u16 skip_port1;
+	u16 skip_port2;
+	u16 n_skip_ecmp;
+	const u16 *skip_ecmp; /* busy ECMP candidates, owned by the hook */
+	u8 proto;
+	bool is_icmp;
+	enum psnat_eim_filter eim_filter;
+	bool eif;	/* flow will open a reverse mapping */
+	bool eif_share;	/* no exclusive port left: allow ordinary sharing */
+	struct sock *eif_sk;	/* router socket opening the mapping, if any */
+	int ifindex;
+	u32 eif_skipped;
+	u32 probes_used;
+	u32 probe_limit;
+	u32 eim_skipped;
+	bool budget_capped;
+};
+
+/* Check confirmed conntrack first, then claim a pending slot, then recheck
+ * confirmed conntrack so confirm-vs-retire races cannot duplicate a tuple.
+ * Relies on conntrack inserting into the hash before setting IPS_CONFIRMED
+ * (Linux 6.18, and backported to 6.6 / 6.12 stable).
+ */
+static int psnat_try_claim_port(unsigned short port, void *data)
+{
+	struct psnat_candidate_ctx *c = data;
+	struct psnat_claim_key key;
+	unsigned int si;
+
+	if (port == c->skip_port1 || port == c->skip_port2)
+		return 1;
+	for (si = 0; si < c->n_skip_ecmp; si++) {
+		if (port == c->skip_ecmp[si])
+			return 1;
+	}
+
+	if (c->eim_filter != PSNAT_EIM_ANY && c->eim) {
+		bool used = atomic_read(&c->eim->port_use[port]) > 0;
+
+		if (c->eim_filter == PSNAT_EIM_FREE_ONLY && used) {
+			c->eim_skipped++;
+			return 1;
+		}
+		if (c->eim_filter == PSNAT_EIM_USED_ONLY && !used)
+			return 1;
+	}
+
+	c->reply.dst.u3.ip = c->public_ip;
+	if (c->is_icmp)
+		c->reply.src.u.icmp.id = htons(port);
+	else
+		c->reply.dst.u.all = htons(port);
+
+	/* Like the EIM filter, a port skipped here does not use up a probe. */
+	if (c->eif && !c->eif_share &&
+	    psnat_eif_port_busy(c->eim, c->ct, &c->reply, c->zone_id, c->ifindex,
+				c->eif_sk)) {
+		c->eif_skipped++;
+		return 1;
+	}
+
+	if (c->probe_limit && c->probes_used >= c->probe_limit) {
+		c->budget_capped = true;
+		return 1;
+	}
+	c->probes_used++;
+
+	if (nf_conntrack_tuple_taken(&c->reply, c->ct))
+		return 1;
+
+	memset(&key, 0, sizeof(key));
+	key.remote_ip = c->reply.src.u3.ip;
+	key.public_ip = c->public_ip;
+	key.remote_port = c->is_icmp ?
+		htons(((u16)c->reply.dst.u.icmp.type << 8) |
+		      c->reply.dst.u.icmp.code) :
+		c->reply.src.u.all;
+	key.public_port = htons(port);
+	key.zone_id = c->zone_id;
+	key.proto = c->proto;
+
+	if (psnat_claim_acquire(c->pnet, &key, c->ct))
+		return 1;
+
+	if (nf_conntrack_tuple_taken(&c->reply, c->ct)) {
+		atomic64_inc(&c->pnet->stats.recheck_hits);
+		psnat_claim_release(c->pnet, &key, c->ct);
+		return 1;
+	}
+
+	c->claimed_key = key;
+	return 0;
+}
+
+static struct psnat_policy *psnat_policy_find_key_rcu(const struct psnat_net *pnet,
+						    bool by_ifindex,
+						    int ifindex,
+						    const char *ifname)
+{
+	struct psnat_policy *pol;
+
+	list_for_each_entry_rcu(pol, &pnet->policies, list) {
+		if (by_ifindex) {
+			if (pol->by_ifindex && pol->ifindex == ifindex)
+				return pol;
+		} else if (!pol->by_ifindex && strcmp(pol->ifname, ifname) == 0) {
+			return pol;
+		}
+	}
+	return NULL;
+}
+
+static struct psnat_policy *psnat_policy_match_dev_rcu(const struct psnat_net *pnet,
+						     const struct net_device *dev)
+{
+	struct psnat_policy *pol, *name_match = NULL;
+
+	list_for_each_entry_rcu(pol, &pnet->policies, list) {
+		if (pol->by_ifindex) {
+			if (pol->ifindex == dev->ifindex)
+				return pol;
+		} else if (!name_match &&
+			   strncmp(pol->ifname, dev->name, IFNAMSIZ) == 0) {
+			name_match = pol;
+		}
+	}
+	return name_match;
+}
+
+/*
+ * Netlink skips the consistency check while cb->seq is 0, so the generation
+ * skips 0 on wrap. Readers use READ_ONCE without the lock.
+ */
+static void psnat_policy_gen_bump_locked(struct psnat_net *pnet)
+{
+	unsigned int gen = pnet->policy_gen + 1;
+
+	WRITE_ONCE(pnet->policy_gen, gen ? gen : 1);
+}
+
+static struct psnat_policy *psnat_policy_find_key_locked(const struct psnat_net *pnet,
+						       bool by_ifindex,
+						       int ifindex,
+						       const char *ifname)
+{
+	struct psnat_policy *pol;
+
+	list_for_each_entry(pol, &pnet->policies, list) {
+		if (by_ifindex) {
+			if (pol->by_ifindex && pol->ifindex == ifindex)
+				return pol;
+		} else if (!pol->by_ifindex && strcmp(pol->ifname, ifname) == 0) {
+			return pol;
+		}
+	}
+	return NULL;
+}
+
+static bool psnat_icmp_has_id(u8 type)
+{
+	return type == ICMP_ECHO || type == ICMP_TIMESTAMP ||
+	       type == ICMP_INFO_REQUEST || type == ICMP_ADDRESS;
+}
+
+static bool psnat_ipv4_is_non_global(__be32 addr)
+{
+	u32 h = ntohl(addr);
+
+	if (ipv4_is_loopback(addr) || ipv4_is_private_10(addr) ||
+	    ipv4_is_private_172(addr) || ipv4_is_private_192(addr) ||
+	    ipv4_is_linklocal_169(addr) || ipv4_is_multicast(addr) ||
+	    ipv4_is_lbcast(addr) || ipv4_is_zeronet(addr))
+		return true;
+	/* RFC 6598 Shared Address Space (100.64.0.0/10), e.g. CGNAT/Tailscale. */
+	if ((h & 0xffc00000u) == 0x64400000u)
+		return true;
+	return false;
+}
+
+/* Strictly select a primary RT_SCOPE_UNIVERSE IPv4 address belonging to dev
+ * itself (never falling back to another interface's address like
+ * inet_select_addr() can during PPPoE/DHCP transitions).
+ */
+static __be32 psnat_dev_select_ipv4_rcu(const struct net_device *dev, __be32 dst)
+{
+	struct in_device *in_dev = __in_dev_get_rcu(dev);
+	const struct in_ifaddr *ifa;
+	__be32 fallback = 0;
+
+	if (!in_dev)
+		return 0;
+
+	in_dev_for_each_ifa_rcu(ifa, in_dev) {
+		if (ifa->ifa_flags & IFA_F_SECONDARY)
+			continue;
+		if (ifa->ifa_scope > RT_SCOPE_UNIVERSE)
+			continue;
+		if (!dst || inet_ifa_match(dst, ifa))
+			return ifa->ifa_local;
+		if (!fallback)
+			fallback = ifa->ifa_local;
+	}
+	return fallback;
+}
+
+static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
+				   const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	struct psnat_policy *pol;
+	struct nf_conn *ct;
+	enum ip_conntrack_info ctinfo;
+	const struct rtable *rt;
+	struct nf_nat_range2 range = { 0 };
+	struct psnat_candidate_ctx ctx;
+	u16 cands[PSNAT_ECMP_CANDIDATES];
+	struct psnat_eim_key eim_key;
+	struct psnat_ecmp_dst_key ecmp_dkey;
+	enum psnat_result rc = PSNAT_BUDGET;
+	__be32 public_ip, daddr;
+	unsigned short port = 0, eif_moved = 0;
+	unsigned int start, ret, limit;
+	bool use_eim, eim_hit = false, eim_conflict = false;
+	bool eim_force_update = false, eim_anchored = false;
+	bool use_ecmp, ecmp_sample = false;
+	bool ecmp_hit = false, ecmp_explored = false, ecmp_fallback = false;
+	u8 proto;
+
+	if (!state->out || skb->protocol != htons(ETH_P_IP))
+		return NF_ACCEPT;
+
+	rcu_read_lock();
+	pol = psnat_policy_match_dev_rcu(pnet, state->out);
+	if (!pol) {
+		rcu_read_unlock();
+		return NF_ACCEPT;
+	}
+
+	ct = nf_ct_get(skb, &ctinfo);
+	if (!ct || nf_ct_l3num(ct) != NFPROTO_IPV4 ||
+	    nf_ct_is_confirmed(ct) || nf_nat_initialized(ct, NF_NAT_MANIP_SRC)) {
+		rcu_read_unlock();
+		return NF_ACCEPT;
+	}
+
+	proto = nf_ct_protonum(ct);
+	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP &&
+	    proto != IPPROTO_ICMP) {
+		rcu_read_unlock();
+		return NF_ACCEPT;
+	}
+
+	rt = skb_rtable(skb);
+	daddr = ct->tuplehash[IP_CT_DIR_REPLY].tuple.src.u3.ip;
+
+	if (pol->flags & PSNAT_POLICY_F_GATEWAY_ONLY) {
+		if (!rt || !rt->rt_uses_gateway || psnat_ipv4_is_non_global(daddr)) {
+			rcu_read_unlock();
+			return NF_ACCEPT;
+		}
+	}
+
+	if (pol->flags & PSNAT_POLICY_F_MASQUERADE) {
+		/* Source 0.0.0.0 (e.g. DHCP client) must not be masqueraded. */
+		if (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3.ip == 0) {
+			rcu_read_unlock();
+			return NF_ACCEPT;
+		}
+		/* Ordinary single-IP WAN/bypass-router masquerade does not
+		 * need restricted ICMP ID mapping; let fw4 masquerade handle
+		 * ICMP cleanly.
+		 */
+		if (proto == IPPROTO_ICMP) {
+			rcu_read_unlock();
+			return NF_ACCEPT;
+		}
+		if (!rt) {
+			rcu_read_unlock();
+			return NF_DROP;
+		}
+		public_ip = psnat_dev_select_ipv4_rcu(state->out,
+						      rt_nexthop(rt, daddr));
+		if (!public_ip) {
+			rcu_read_unlock();
+			return NF_DROP;
+		}
+	} else {
+		/* Only ICMP queries with an Identifier can be mapped into the
+		 * PSID port set; drop any other IP_CT_NEW ICMP type instead of
+		 * leaking an unmapped ID onto the shared IPv4 address. ICMP
+		 * errors are IP_CT_RELATED and handled by
+		 * nf_nat_icmp_reply_translation().
+		 */
+		if (proto == IPPROTO_ICMP &&
+		    !psnat_icmp_has_id(ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.icmp.type)) {
+			rcu_read_unlock();
+			return NF_DROP;
+		}
+		public_ip = pol->public_ip;
+	}
+
+	use_eim = (proto == IPPROTO_UDP && (pol->flags & PSNAT_POLICY_F_EIM_UDP));
+	use_ecmp = ((proto == IPPROTO_TCP || proto == IPPROTO_UDP) &&
+		    (pol->flags & PSNAT_POLICY_F_ECMP));
+	if (use_ecmp) {
+		if (proto == IPPROTO_UDP) {
+			ecmp_sample = true;
+		} else if (pskb_may_pull(skb, sizeof(struct iphdr))) {
+			const struct iphdr *iph = ip_hdr(skb);
+
+			if (iph->ihl >= 5) {
+				struct tcphdr _th, *th;
+
+				th = skb_header_pointer(skb, iph->ihl * 4,
+							sizeof(_th), &_th);
+				ecmp_sample = th && th->syn && !th->ack;
+			}
+		}
+	}
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.pnet = pnet;
+	ctx.pol = pol;
+	ctx.ct = ct;
+	ctx.eim = use_eim ? smp_load_acquire(&pnet->eim) : NULL;
+	ctx.reply = ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	ctx.public_ip = public_ip;
+	ctx.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
+	ctx.proto = proto;
+	ctx.is_icmp = (proto == IPPROTO_ICMP);
+	ctx.probe_limit = pol->budget;
+	ctx.ifindex = state->out->ifindex;
+	/* Forwarded UDP creates an inbound mapping, and so do the router services
+	 * the policy lists. Exclude other router sockets, hairpin traffic and flows
+	 * already translated by port forwards.
+	 */
+	ctx.eif = ctx.eim && (pol->flags & PSNAT_POLICY_F_EIF_UDP) &&
+		  skb->skb_iif != state->out->ifindex && !(ct->status & IPS_DST_NAT);
+	if (ctx.eif && !skb->skb_iif) {
+		ctx.eif_sk = psnat_eif_local_owner(pol, state->net, state->sk, ct);
+		ctx.eif = ctx.eif_sk != NULL;
+	}
+
+	/* EIM lookup runs before ECMP so existing UDP endpoint bindings always
+	 * keep RFC 4787 endpoint-independent mapping; brand-new UDP sockets
+	 * still use ECMP candidates and publish the chosen port into EIM.
+	 */
+	if (use_eim) {
+		u16 cached_port = 0;
+
+		memset(&eim_key, 0, sizeof(eim_key));
+		eim_key.src_ip = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3.ip;
+		eim_key.public_ip = public_ip;
+		eim_key.src_port = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u.udp.port;
+		eim_key.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
+		eim_key.proto = proto;
+
+		if (psnat_eim_lookup(pnet, &eim_key, &cached_port)) {
+			if (psnat_port_test(pol->port_bits, cached_port)) {
+				if (!psnat_try_claim_port(cached_port, &ctx)) {
+					port = cached_port;
+					rc = PSNAT_FOUND;
+					eim_hit = true;
+				} else if (ctx.eif_skipped) {
+					/* Another endpoint owns this port for every
+					 * remote. Move the binding, or the next flows
+					 * would each get a different port.
+					 */
+					eif_moved = cached_port;
+				} else {
+					ctx.skip_port1 = cached_port;
+					eim_conflict = true;
+					atomic64_inc(&pnet->stats.eim_conflicts);
+				}
+			} else {
+				eim_force_update = true;
+			}
+		}
+	}
+
+	if (use_ecmp) {
+		memset(&ecmp_dkey, 0, sizeof(ecmp_dkey));
+		ecmp_dkey.remote_ip = ctx.reply.src.u3.ip;
+		ecmp_dkey.public_ip = public_ip;
+		ecmp_dkey.remote_port = ctx.reply.src.u.all;
+		ecmp_dkey.zone_id = ctx.zone_id;
+		ecmp_dkey.proto = proto;
+
+		if (rc != PSNAT_FOUND) {
+			bool tracked = false, explore = false;
+			unsigned int n_cands, n_busy = 0, ci;
+
+			n_cands = psnat_ecmp_pick_candidates(pnet, &ecmp_dkey,
+							    pol->port_bits, cands,
+							    &tracked, &explore);
+			/* Each busy candidate costs a probe. Keep half of an explicit
+			 * budget for the ordinary search so a saturated destination
+			 * cannot drop flows while other ports are free.
+			 */
+			if (n_cands > 0 && !pol->auto_budget)
+				n_cands = min_t(unsigned int, n_cands,
+						max_t(u32, pol->budget / 2, 1));
+			if (n_cands > 0) {
+				if (use_eim)
+					ctx.eim_filter = PSNAT_EIM_FREE_ONLY;
+				for (ci = 0; ci < n_cands; ci++) {
+					u32 before_probes = ctx.probes_used;
+
+					if (!psnat_port_test(pol->port_bits, cands[ci]))
+						continue;
+					if (!psnat_try_claim_port(cands[ci], &ctx)) {
+						port = cands[ci];
+						rc = PSNAT_FOUND;
+						ecmp_hit = true;
+						break;
+					}
+					/* Compact in place: n_busy never passes ci. */
+					if (ctx.probes_used > before_probes)
+						cands[n_busy++] = cands[ci];
+				}
+				ctx.skip_ecmp = cands;
+				ctx.n_skip_ecmp = n_busy;
+				ctx.eim_filter = PSNAT_EIM_ANY;
+				if (!ecmp_hit)
+					ecmp_fallback = true;
+			} else if (tracked && explore) {
+				ecmp_explored = true;
+			}
+		}
+	}
+
+	if (rc != PSNAT_FOUND) {
+		/* Not a counter: a sequential start would let anyone who sees
+		 * one mapping predict the next public port (RFC 6056). Claims,
+		 * not distinct starts, keep concurrent flows apart.
+		 */
+		start = get_random_u32_below(pol->count);
+		limit = pol->auto_budget ? min_t(u32, pol->budget, PSNAT_FAST_PROBES)
+					 : pol->budget;
+
+		if (use_eim) {
+			u16 orig_port = ntohs(eim_key.src_port);
+
+			if (orig_port && orig_port != ctx.skip_port1 &&
+			    ctx.probes_used < ctx.probe_limit &&
+			    psnat_port_test(pol->port_bits, orig_port) &&
+			    (!ctx.eim || atomic_read(&ctx.eim->port_use[orig_port]) == 0)) {
+				u32 skipped = ctx.eif_skipped;
+
+				if (!psnat_try_claim_port(orig_port, &ctx)) {
+					port = orig_port;
+					rc = PSNAT_FOUND;
+				} else if (ctx.eif_skipped == skipped) {
+					ctx.skip_port2 = orig_port;
+				}
+			}
+			if (rc != PSNAT_FOUND) {
+				ctx.eim_filter = PSNAT_EIM_FREE_ONLY;
+				ctx.eim_skipped = 0;
+				/* An exclusive port is worth a longer walk: skipping
+				 * used ports needs no conntrack lookup.
+				 */
+				rc = psnat_select_order(pol->data, pol->data + pol->count,
+						       pol->count, start,
+						       ctx.eif ? pol->budget : limit,
+						       psnat_try_claim_port, &ctx, &port);
+				/* Pass 2 probes only candidates skipped as EIM-used in Pass 1,
+				 * so both passes share pol->budget without duplicate lookups.
+				 */
+				if (rc != PSNAT_FOUND && ctx.eim_skipped) {
+					if (ctx.probes_used >= ctx.probe_limit) {
+						ctx.budget_capped = true;
+					} else {
+						ctx.eim_filter = PSNAT_EIM_USED_ONLY;
+						rc = psnat_select_order(pol->data,
+								       pol->data + pol->count,
+								       pol->count, start, limit,
+								       psnat_try_claim_port,
+								       &ctx, &port);
+					}
+				}
+				ctx.eim_filter = PSNAT_EIM_ANY;
+			}
+			/* Every port has an owner. Share one per destination like
+			 * ordinary SNAT, without opening it for this endpoint.
+			 */
+			if (rc != PSNAT_FOUND && ctx.eif_skipped) {
+				ctx.eif_share = true;
+				if (eif_moved && !psnat_try_claim_port(eif_moved, &ctx)) {
+					port = eif_moved;
+					rc = PSNAT_FOUND;
+					eim_hit = true;
+				} else {
+					if (eif_moved)
+						ctx.skip_port1 = eif_moved;
+					rc = psnat_select_order(pol->data,
+							       pol->data + pol->count,
+							       pol->count, start, limit,
+							       psnat_try_claim_port,
+							       &ctx, &port);
+				}
+			}
+		} else {
+			rc = psnat_select_order(pol->data, pol->data + pol->count,
+					       pol->count, start, limit,
+					       psnat_try_claim_port, &ctx, &port);
+		}
+
+		if (rc != PSNAT_FOUND && ctx.budget_capped)
+			rc = PSNAT_BUDGET;
+
+		/* Bound extra conntrack lookups under sustained exhaustion.
+		 * Explicit nonzero budgets always take precedence, including
+		 * values above 64.
+		 */
+		if (rc == PSNAT_BUDGET && limit < pol->budget &&
+		    __ratelimit(&pol->extend_limit)) {
+			ctx.budget_capped = false;
+			atomic64_inc(&pnet->stats.extended);
+			rc = psnat_select_order_from(pol->data, pol->data + pol->count,
+						    pol->count, start, limit, pol->budget,
+						    psnat_try_claim_port, &ctx, &port);
+			if (rc != PSNAT_FOUND && ctx.budget_capped)
+				rc = PSNAT_BUDGET;
+		}
+	}
+
+	if (rc != PSNAT_FOUND) {
+		rcu_read_unlock();
+		if (use_eim && !eim_conflict)
+			atomic64_inc(&pnet->stats.eim_misses);
+		if (rc == PSNAT_EXHAUSTED)
+			atomic64_inc(&pnet->stats.exhausted);
+		else
+			atomic64_inc(&pnet->stats.budget_miss);
+		return NF_DROP;
+	}
+
+	if (eif_moved && !eim_hit) {
+		if (ctx.eif_share) {
+			eim_conflict = true;
+			atomic64_inc(&pnet->stats.eim_conflicts);
+		} else {
+			psnat_eim_forget(pnet, &eim_key, eif_moved);
+		}
+	}
+
+	if (use_eim && !eim_hit && !eim_conflict) {
+		u16 winner = psnat_eim_publish(pnet, &eim_key, port, ct,
+					      eim_force_update, pol->port_bits,
+					      &eim_anchored);
+		if (winner != port) {
+			struct psnat_claim_key old_key = ctx.claimed_key;
+
+			ctx.eim_filter = PSNAT_EIM_ANY;
+			ctx.probe_limit = 0;
+			ctx.skip_port1 = 0;
+			ctx.skip_port2 = 0;
+			ctx.n_skip_ecmp = 0;
+			if (!psnat_try_claim_port(winner, &ctx)) {
+				psnat_claim_release(pnet, &old_key, ct);
+				port = winner;
+				eim_hit = true;
+				ecmp_hit = false;
+			} else {
+				eim_conflict = true;
+				atomic64_inc(&pnet->stats.eim_conflicts);
+			}
+		}
+	}
+
+	if (pol->flags & PSNAT_POLICY_F_MASQUERADE) {
+		struct nf_conn_nat *nat = nf_ct_nat_ext_add(ct);
+
+		if (nat)
+			nat->masq_index = state->out->ifindex;
+	}
+
+	range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
+	range.min_addr.ip = public_ip;
+	range.max_addr.ip = public_ip;
+	if (ctx.is_icmp) {
+		range.min_proto.icmp.id = htons(port);
+		range.max_proto.icmp.id = htons(port);
+	} else {
+		range.min_proto.all = htons(port);
+		range.max_proto.all = htons(port);
+	}
+
+	ret = nf_nat_setup_info(ct, &range, NF_NAT_MANIP_SRC);
+	if (ret == NF_ACCEPT && ctx.eif)
+		psnat_eif_publish(ctx.eim, ct, pol, state->out->ifindex, ctx.zone_id,
+				  ctx.eif_sk);
+	rcu_read_unlock();
+
+	if (ret != NF_ACCEPT) {
+		psnat_claim_release(pnet, &ctx.claimed_key, ct);
+		if (eim_anchored)
+			psnat_eim_detach_anchor(pnet, &eim_key, ct);
+		atomic64_inc(&pnet->stats.nat_fail);
+		return NF_DROP;
+	}
+
+	atomic64_inc(&pnet->stats.selected);
+	if (ctx.is_icmp)
+		atomic64_inc(&pnet->stats.icmp_mapped);
+	if (eim_hit) {
+		atomic64_inc(&pnet->stats.eim_hits);
+		if (!eim_anchored)
+			psnat_eim_publish(pnet, &eim_key, port, ct, false, NULL,
+					 &eim_anchored);
+	} else if (use_eim && !eim_conflict) {
+		atomic64_inc(&pnet->stats.eim_misses);
+	}
+	if (ecmp_hit)
+		atomic64_inc(&pnet->stats.ecmp_hits);
+	else if (ecmp_explored)
+		atomic64_inc(&pnet->stats.ecmp_explores);
+	else if (ecmp_fallback)
+		atomic64_inc(&pnet->stats.ecmp_fallbacks);
+
+	if (ecmp_sample) {
+		struct psnat_ecmp_inflight_key ikey;
+
+		memset(&ikey, 0, sizeof(ikey));
+		ikey.remote_ip = ecmp_dkey.remote_ip;
+		ikey.public_ip = public_ip;
+		ikey.remote_port = ecmp_dkey.remote_port;
+		ikey.public_port = port;
+		ikey.zone_id = ecmp_dkey.zone_id;
+		ikey.proto = proto;
+		psnat_ecmp_inflight_put(pnet, &ikey, (unsigned long)ct, !ecmp_hit);
+	}
+	return NF_ACCEPT;
+}
+
+/* Requests only; strict validation rejects reply-only attributes as NLA_UNSPEC. */
+static const struct nla_policy psnat_policy[PSNAT_ATTR_MAX + 1] = {
+	[PSNAT_ATTR_IFINDEX]		= { .type = NLA_U32 },
+	[PSNAT_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
+	[PSNAT_ATTR_PUBLIC_IP]		= { .type = NLA_U32 },
+	[PSNAT_ATTR_PORT_BITMAP]	= NLA_POLICY_EXACT_LEN(PSNAT_BITMAP_BYTES),
+	[PSNAT_ATTR_BUDGET]		= { .type = NLA_U32 },
+	[PSNAT_ATTR_FLAGS]		= { .type = NLA_U32 },
+	[PSNAT_ATTR_INGRESS_IFNAME]	= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
+	[PSNAT_ATTR_EIF_CGROUPS]	= { .type = NLA_NUL_STRING,
+				    .len = PSNAT_EIF_CGROUPS_LEN - 1 },
+};
+
+static int psnat_ensure_hook_locked(struct net *net, struct psnat_net *pnet)
+{
+	int err;
+
+	if (!pnet->claims) {
+		struct psnat_claim_table *claims = psnat_claim_table_alloc();
+
+		if (!claims)
+			return -ENOMEM;
+		smp_store_release(&pnet->claims, claims);
+	}
+
+	if (pnet->hook_registered)
+		return 0;
+
+	err = nf_ct_netns_get(net, NFPROTO_IPV4);
+	if (err)
+		return err;
+
+	err = nf_nat_ipv4_register_fn(net, &pnet->nat_hook);
+	if (err) {
+		nf_ct_netns_put(net, NFPROTO_IPV4);
+		return err;
+	}
+
+	err = nf_nat_ipv4_register_fn(net, &pnet->dnat_hook);
+	if (err) {
+		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
+		nf_ct_netns_put(net, NFPROTO_IPV4);
+		return err;
+	}
+
+	err = nf_register_net_hooks(net, pnet->eif_hooks, ARRAY_SIZE(pnet->eif_hooks));
+	if (err) {
+		nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
+		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
+		nf_ct_netns_put(net, NFPROTO_IPV4);
+		return err;
+	}
+	WRITE_ONCE(pnet->hook_registered, true);
+	return 0;
+}
+
+static void psnat_maybe_unhook_locked(struct net *net, struct psnat_net *pnet)
+{
+	if (!pnet->hook_registered || pnet->policy_count > 0)
+		return;
+
+	nf_unregister_net_hooks(net, pnet->eif_hooks, ARRAY_SIZE(pnet->eif_hooks));
+	nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
+	nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
+	WRITE_ONCE(pnet->hook_registered, false);
+	synchronize_rcu();
+	/* Keep live claims across a rapid policy reinstall until reaped. */
+	nf_ct_netns_put(net, NFPROTO_IPV4);
+}
+
+static void psnat_unhook_work(struct work_struct *work)
+{
+	struct psnat_net *pnet = container_of(work, struct psnat_net, unhook_work);
+
+	/* Outside RTNL; recheck in case a new policy won the race. */
+	mutex_lock(&pnet->lock);
+	psnat_maybe_unhook_locked(pnet->net, pnet);
+	psnat_maybe_drain_eim_locked(pnet);
+	psnat_maybe_disable_ecmp_locked(pnet->net, pnet);
+	mutex_unlock(&pnet->lock);
+}
+
+static int psnat_parse_selector(struct genl_info *info, bool *by_ifindex,
+			       int *ifindex, char ifname[IFNAMSIZ])
+{
+	bool has_ifindex = info->attrs[PSNAT_ATTR_IFINDEX] != NULL;
+	bool has_ifname = info->attrs[PSNAT_ATTR_IFNAME] != NULL;
+	ssize_t len;
+	u32 ifindex_u32;
+
+	if (has_ifindex == has_ifname)
+		return -EINVAL;
+
+	if (has_ifindex) {
+		ifindex_u32 = nla_get_u32(info->attrs[PSNAT_ATTR_IFINDEX]);
+		if (!ifindex_u32 || ifindex_u32 > INT_MAX)
+			return -EINVAL;
+		*by_ifindex = true;
+		*ifindex = (int)ifindex_u32;
+		ifname[0] = '\0';
+		return 0;
+	}
+
+	len = nla_strscpy(ifname, info->attrs[PSNAT_ATTR_IFNAME], IFNAMSIZ);
+	if (len < 1 || !dev_valid_name(ifname))
+		return -EINVAL;
+
+	*by_ifindex = false;
+	*ifindex = 0;
+	return 0;
+}
+
+/* Every path needs at least one component and no empty ones. */
+static bool psnat_eif_cgroups_valid(const char *s)
+{
+	bool empty = true;
+
+	for (;; s++) {
+		if (*s && *s != ',' && *s != '/') {
+			empty = false;
+			continue;
+		}
+		if (empty)
+			return false;
+		if (!*s)
+			return true;
+		empty = true;
+	}
+}
+
+static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
+{
+	struct net *net = genl_info_net(info);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_policy *pol, *old;
+	const u8 *bits = NULL;
+	const char *eif_cgroups = NULL;
+	char ifname[IFNAMSIZ];
+	char ingress_ifname[IFNAMSIZ] = "";
+	bool by_ifindex = false, is_masq;
+	int ifindex = 0;
+	u32 count, budget, stride, flags = 0, i, n;
+	__be32 public_ip = 0;
+	bool dev_exists;
+	int err;
+
+	err = psnat_parse_selector(info, &by_ifindex, &ifindex, ifname);
+	if (err)
+		return err;
+
+	if (info->attrs[PSNAT_ATTR_FLAGS]) {
+		flags = nla_get_u32(info->attrs[PSNAT_ATTR_FLAGS]);
+		if (flags & ~PSNAT_POLICY_FLAGS_MASK)
+			return -EINVAL;
+	}
+	is_masq = (flags & PSNAT_POLICY_F_MASQUERADE) != 0;
+	if ((flags & PSNAT_POLICY_F_EIF_UDP) && !(flags & PSNAT_POLICY_F_EIM_UDP))
+		return -EINVAL;
+	/* Labels mark inbound flows for the firewall and for address cleanup. */
+	if ((flags & PSNAT_POLICY_F_EIF_UDP) && !IS_ENABLED(CONFIG_NF_CONNTRACK_LABELS))
+		return -EOPNOTSUPP;
+	if (info->attrs[PSNAT_ATTR_EIF_CGROUPS]) {
+		eif_cgroups = nla_data(info->attrs[PSNAT_ATTR_EIF_CGROUPS]);
+		if (!(flags & PSNAT_POLICY_F_EIF_UDP) ||
+		    !psnat_eif_cgroups_valid(eif_cgroups))
+			return -EINVAL;
+		if (!IS_ENABLED(CONFIG_SOCK_CGROUP_DATA))
+			return -EOPNOTSUPP;
+	}
+
+	if (info->attrs[PSNAT_ATTR_PUBLIC_IP])
+		public_ip = nla_get_be32(info->attrs[PSNAT_ATTR_PUBLIC_IP]);
+
+	if (is_masq) {
+		if (info->attrs[PSNAT_ATTR_PUBLIC_IP])
+			return -EINVAL;
+	} else {
+		if (!public_ip || !info->attrs[PSNAT_ATTR_PORT_BITMAP])
+			return -EINVAL;
+	}
+
+	if (info->attrs[PSNAT_ATTR_INGRESS_IFNAME]) {
+		ssize_t ilen;
+
+		if (!(flags & PSNAT_POLICY_F_ECMP))
+			return -EINVAL;
+		ilen = nla_strscpy(ingress_ifname,
+				   info->attrs[PSNAT_ATTR_INGRESS_IFNAME],
+				   IFNAMSIZ);
+		if (ilen < 1 || !dev_valid_name(ingress_ifname))
+			return -EINVAL;
+	}
+
+	if (info->attrs[PSNAT_ATTR_PORT_BITMAP]) {
+		bits = nla_data(info->attrs[PSNAT_ATTR_PORT_BITMAP]);
+		if (psnat_port_test(bits, 0))
+			return -EINVAL;
+		count = 0;
+		for (i = 0; i < PSNAT_BITMAP_BYTES; i++)
+			count += hweight8(bits[i]);
+		if (!count)
+			return -EINVAL;
+	} else {
+		count = PSNAT_DEFAULT_PORT_MAX - PSNAT_DEFAULT_PORT_MIN + 1;
+	}
+
+	budget = info->attrs[PSNAT_ATTR_BUDGET] ?
+		 nla_get_u32(info->attrs[PSNAT_ATTR_BUDGET]) : 0;
+
+	stride = psnat_stride(count);
+	if (!stride)
+		return -EINVAL;
+
+	pol = kvzalloc(struct_size(pol, data, (size_t)count * 2), GFP_KERNEL);
+	if (!pol)
+		return -ENOMEM;
+
+	pol->by_ifindex = by_ifindex;
+	pol->ifindex = ifindex;
+	strscpy(pol->ifname, ifname, IFNAMSIZ);
+	strscpy(pol->ingress_ifname, ingress_ifname, IFNAMSIZ);
+	if (eif_cgroups)
+		strscpy(pol->eif_cgroups, eif_cgroups, sizeof(pol->eif_cgroups));
+	pol->public_ip = public_ip;
+	pol->flags = flags;
+	pol->count = count;
+	pol->auto_budget = !budget;
+	pol->budget = min_t(u32, count, budget ?: PSNAT_DEFAULT_BUDGET);
+	ratelimit_state_init(&pol->extend_limit, HZ / 8, PSNAT_EXTEND_BURST);
+	/* Count throttling via budget_miss instead of logging in the packet path. */
+	ratelimit_set_flags(&pol->extend_limit, RATELIMIT_MSG_ON_RELEASE);
+	pol->stride = stride;
+	if (bits) {
+		memcpy(pol->port_bits, bits, PSNAT_BITMAP_BYTES);
+	} else {
+		for (i = PSNAT_DEFAULT_PORT_MIN; i <= PSNAT_DEFAULT_PORT_MAX; i++)
+			psnat_port_set(pol->port_bits, i);
+	}
+	for (i = 1, n = 0; i <= 65535; i++)
+		if (psnat_port_test(pol->port_bits, i))
+			pol->data[n++] = i;
+	if (psnat_build_hybrid_order(pol->data + count, count,
+				    PSNAT_HYBRID_NEAR) != count) {
+		kvfree(pol);
+		return -EINVAL;
+	}
+
+	mutex_lock(&pnet->lock);
+	/* Unlisting precedes NETDEV_UNREGISTER. The notifier takes this same
+	 * mutex, so it cannot miss a policy published after the lookup.
+	 */
+	if (by_ifindex) {
+		rcu_read_lock();
+		dev_exists = dev_get_by_index_rcu(net, ifindex) != NULL;
+		rcu_read_unlock();
+		if (!dev_exists) {
+			mutex_unlock(&pnet->lock);
+			kvfree(pol);
+			return -ENODEV;
+		}
+	}
+	if ((pol->flags & PSNAT_POLICY_F_EIM_UDP) && !pnet->eim) {
+		struct psnat_eim_table *eim = psnat_eim_table_alloc();
+
+		if (!eim) {
+			mutex_unlock(&pnet->lock);
+			kvfree(pol);
+			return -ENOMEM;
+		}
+		smp_store_release(&pnet->eim, eim);
+	}
+	if (pol->flags & PSNAT_POLICY_F_EIF_UDP)
+		WRITE_ONCE(pnet->eif_used, true);
+	if (pol->flags & PSNAT_POLICY_F_ECMP) {
+		err = psnat_ensure_ecmp_locked(net, pnet);
+		if (err) {
+			mutex_unlock(&pnet->lock);
+			kvfree(pol);
+			return err;
+		}
+	}
+	err = psnat_ensure_hook_locked(net, pnet);
+	if (err) {
+		if (pol->flags & PSNAT_POLICY_F_ECMP)
+			psnat_maybe_disable_ecmp_locked(net, pnet);
+		mutex_unlock(&pnet->lock);
+		kvfree(pol);
+		return err;
+	}
+
+	pol->id = pnet->policy_gen;
+	old = psnat_policy_find_key_locked(pnet, pol->by_ifindex, pol->ifindex,
+					  pol->ifname);
+	if (old) {
+		bool disabled_eim = (old->flags & PSNAT_POLICY_F_EIM_UDP) &&
+				    !(pol->flags & PSNAT_POLICY_F_EIM_UDP);
+		bool disabled_ecmp = (old->flags & PSNAT_POLICY_F_ECMP) &&
+				     !(pol->flags & PSNAT_POLICY_F_ECMP);
+		__be32 old_ip = old->public_ip;
+
+		/* An identical hotplug refresh must not revoke active mappings. */
+		if (pol->flags == old->flags && pol->public_ip == old_ip &&
+		    !memcmp(pol->port_bits, old->port_bits, sizeof(pol->port_bits)))
+			pol->id = old->id;
+		list_replace_rcu(&old->list, &pol->list);
+		kvfree_rcu(old, rcu);
+		if (old_ip && old_ip != pol->public_ip)
+			psnat_ecmp_flush_ip(pnet, old_ip);
+		psnat_ecmp_dev_hooks_sync_locked(net, pnet);
+		if (disabled_eim)
+			psnat_maybe_drain_eim_locked(pnet);
+		if (disabled_ecmp)
+			psnat_maybe_disable_ecmp_locked(net, pnet);
+	} else {
+		list_add_rcu(&pol->list, &pnet->policies);
+		pnet->policy_count++;
+		psnat_ecmp_dev_hooks_sync_locked(net, pnet);
+	}
+	psnat_policy_gen_bump_locked(pnet);
+	mutex_unlock(&pnet->lock);
+	return 0;
+}
+
+static int psnat_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
+{
+	struct net *net = genl_info_net(info);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_policy *old;
+	char ifname[IFNAMSIZ];
+	bool by_ifindex = false;
+	int ifindex = 0;
+	int err;
+
+	err = psnat_parse_selector(info, &by_ifindex, &ifindex, ifname);
+	if (err)
+		return err;
+
+	mutex_lock(&pnet->lock);
+	old = psnat_policy_find_key_locked(pnet, by_ifindex, ifindex, ifname);
+	if (!old) {
+		mutex_unlock(&pnet->lock);
+		return -ENOENT;
+	}
+
+	bool was_eim = (old->flags & PSNAT_POLICY_F_EIM_UDP) != 0;
+	bool was_ecmp = (old->flags & PSNAT_POLICY_F_ECMP) != 0;
+
+	list_del_rcu(&old->list);
+	pnet->policy_count--;
+	psnat_policy_gen_bump_locked(pnet);
+	kvfree_rcu(old, rcu);
+	psnat_maybe_unhook_locked(net, pnet);
+	if (was_eim)
+		psnat_maybe_drain_eim_locked(pnet);
+	if (was_ecmp) {
+		psnat_ecmp_dev_hooks_sync_locked(net, pnet);
+		psnat_maybe_disable_ecmp_locked(net, pnet);
+	}
+	mutex_unlock(&pnet->lock);
+	return 0;
+}
+
+static int psnat_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags,
+			    const struct psnat_policy *pol, u8 cmd,
+			    struct netlink_callback *cb)
+{
+	void *hdr;
+
+	hdr = genlmsg_put(skb, portid, seq, &psnat_family, flags, cmd);
+	if (!hdr)
+		return -EMSGSIZE;
+	if (cb)
+		genl_dump_check_consistent(cb, hdr);
+
+	if ((pol->by_ifindex ? nla_put_u32(skb, PSNAT_ATTR_IFINDEX, pol->ifindex)
+			     : nla_put_string(skb, PSNAT_ATTR_IFNAME, pol->ifname)) ||
+	    nla_put_be32(skb, PSNAT_ATTR_PUBLIC_IP, pol->public_ip) ||
+	    nla_put_u32(skb, PSNAT_ATTR_PORT_COUNT, pol->count) ||
+	    nla_put_u32(skb, PSNAT_ATTR_BUDGET, pol->budget) ||
+	    nla_put_u32(skb, PSNAT_ATTR_STRIDE, pol->stride) ||
+	    nla_put_u32(skb, PSNAT_ATTR_FLAGS, pol->flags))
+		goto too_small;
+
+	if (pol->ingress_ifname[0] &&
+	    nla_put_string(skb, PSNAT_ATTR_INGRESS_IFNAME, pol->ingress_ifname))
+		goto too_small;
+	if (pol->eif_cgroups[0] &&
+	    nla_put_string(skb, PSNAT_ATTR_EIF_CGROUPS, pol->eif_cgroups))
+		goto too_small;
+
+	if (cmd == PSNAT_CMD_GET_POLICY_DETAIL) {
+		struct nlattr *attr;
+		u8 *bits;
+
+		attr = nla_reserve(skb, PSNAT_ATTR_PORT_BITMAP, PSNAT_BITMAP_BYTES);
+		if (!attr)
+			goto too_small;
+		bits = nla_data(attr);
+		memcpy(bits, pol->port_bits, PSNAT_BITMAP_BYTES);
+	}
+	genlmsg_end(skb, hdr);
+	return 0;
+
+too_small:
+	genlmsg_cancel(skb, hdr);
+	return -EMSGSIZE;
+}
+
+static int psnat_cmd_get_policy(struct sk_buff *skb, struct genl_info *info)
+{
+	struct net *net = genl_info_net(info);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_policy *pol;
+	struct sk_buff *msg;
+	char ifname[IFNAMSIZ];
+	bool by_ifindex = false;
+	int ifindex = 0;
+	u8 cmd = info->genlhdr->cmd;
+	size_t size = NLMSG_DEFAULT_SIZE;
+	int err;
+
+	err = psnat_parse_selector(info, &by_ifindex, &ifindex, ifname);
+	if (err)
+		return err;
+
+	if (cmd == PSNAT_CMD_GET_POLICY_DETAIL)
+		size += nla_total_size(PSNAT_BITMAP_BYTES);
+	msg = genlmsg_new(size, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	/* Metadata and ports must come from the same RCU snapshot. */
+	rcu_read_lock();
+	pol = psnat_policy_find_key_rcu(pnet, by_ifindex, ifindex, ifname);
+	err = pol ? psnat_fill_policy(msg, info->snd_portid, info->snd_seq, 0,
+				     pol, cmd, NULL) : -ENOENT;
+	rcu_read_unlock();
+	if (err) {
+		nlmsg_free(msg);
+		return err;
+	}
+
+	return genlmsg_reply(msg, info);
+}
+
+static int psnat_cmd_dump_policy(struct sk_buff *skb, struct netlink_callback *cb)
+{
+	struct net *net = sock_net(skb->sk);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_policy *pol;
+	long skip = cb->args[0];
+	long idx = 0;
+
+	/*
+	 * The walk resumes by position, so a list change between batches can
+	 * skip or repeat a policy. Netlink then marks the next message and
+	 * NLMSG_DONE with NLM_F_DUMP_INTR; clients must retry the dump.
+	 */
+	cb->seq = READ_ONCE(pnet->policy_gen);
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(pol, &pnet->policies, list) {
+		if (idx < skip) {
+			idx++;
+			continue;
+		}
+		if (psnat_fill_policy(skb, NETLINK_CB(cb->skb).portid,
+				     cb->nlh->nlmsg_seq, NLM_F_MULTI,
+				     pol, PSNAT_CMD_GET_POLICY, cb))
+			break;
+		idx++;
+	}
+	rcu_read_unlock();
+
+	cb->args[0] = idx;
+	return skb->len;
+}
+
+static int psnat_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
+{
+	struct net *net = sock_net(skb->sk);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	unsigned long now = jiffies;
+	long pos = cb->args[0];
+
+	if (!ecmp)
+		return 0;
+
+	cb->seq = (u32)atomic_read(&ecmp->gen);
+
+	while (pos < (long)(PSNAT_ECMP_DST_BUCKETS * PSNAT_ECMP_DST_WAYS)) {
+		unsigned int b = (unsigned int)pos / PSNAT_ECMP_DST_WAYS;
+		unsigned int start_w = (unsigned int)pos % PSNAT_ECMP_DST_WAYS;
+		struct {
+			bool valid;
+			u8 proto;
+			__be32 dst_ip;
+			__be32 public_ip;
+			u16 dst_port;
+			u32 baseline_us;
+			u32 best_us;
+			u16 best_port;
+			u32 port_count;
+			u64 hits;
+		} snap[PSNAT_ECMP_DST_WAYS];
+		struct psnat_ecmp_dst_bucket *bucket = &ecmp->dsts[b];
+		unsigned int w, i;
+
+		memset(snap, 0, sizeof(snap));
+		/* Read-only snapshot: skip expired entries without mutating. */
+		spin_lock_bh(&bucket->lock);
+		for (w = start_w; w < PSNAT_ECMP_DST_WAYS; w++) {
+			struct psnat_ecmp_dst *s = &bucket->slots[w];
+			u32 best_sc = U32_MAX;
+			u16 best_p = 0;
+			u32 pcnt = 0;
+
+			if (!s->used ||
+			    time_after_eq(now, s->last_used + PSNAT_ECMP_DST_IDLE_TTL))
+				continue;
+			for (i = 0; i < PSNAT_ECMP_TOP_PORTS; i++) {
+				struct psnat_ecmp_port *p = &s->ports[i];
+				u32 sc;
+
+				if (!p->port ||
+				    time_after_eq(now, p->last_seen + PSNAT_ECMP_PORT_TTL))
+					continue;
+				pcnt++;
+				if (psnat_ecmp_port_cooling_down(p, now))
+					continue;
+				sc = psnat_ecmp_port_score(p);
+				if (sc < best_sc) {
+					best_sc = sc;
+					best_p = p->port;
+				}
+			}
+			snap[w].valid = true;
+			snap[w].proto = s->key.proto;
+			snap[w].dst_ip = s->key.remote_ip;
+			snap[w].public_ip = s->key.public_ip;
+			snap[w].dst_port = ntohs(s->key.remote_port);
+			snap[w].baseline_us = s->baseline_rtt_us;
+			snap[w].best_us = best_p ? best_sc : 0;
+			snap[w].best_port = best_p;
+			snap[w].port_count = pcnt;
+			snap[w].hits = s->hits;
+		}
+		spin_unlock_bh(&bucket->lock);
+
+		for (w = start_w; w < PSNAT_ECMP_DST_WAYS; w++) {
+			if (snap[w].valid) {
+				void *hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+							cb->nlh->nlmsg_seq,
+							&psnat_family, NLM_F_MULTI,
+							PSNAT_CMD_DUMP_ECMP);
+				if (!hdr)
+					goto out;
+				genl_dump_check_consistent(cb, hdr);
+				if (nla_put_u8(skb, PSNAT_ATTR_ECMP_PROTO, snap[w].proto) ||
+				    nla_put_be32(skb, PSNAT_ATTR_ECMP_DST_IP, snap[w].dst_ip) ||
+				    nla_put_be32(skb, PSNAT_ATTR_ECMP_PUBLIC_IP, snap[w].public_ip) ||
+				    nla_put_u16(skb, PSNAT_ATTR_ECMP_DST_PORT, snap[w].dst_port) ||
+				    nla_put_u32(skb, PSNAT_ATTR_ECMP_BASELINE_US, snap[w].baseline_us) ||
+				    nla_put_u32(skb, PSNAT_ATTR_ECMP_BEST_US, snap[w].best_us) ||
+				    nla_put_u16(skb, PSNAT_ATTR_ECMP_BEST_PORT, snap[w].best_port) ||
+				    nla_put_u32(skb, PSNAT_ATTR_ECMP_PORT_COUNT, snap[w].port_count) ||
+				    nla_put_u64_64bit(skb, PSNAT_ATTR_ECMP_HITS, snap[w].hits, PSNAT_ATTR_PAD)) {
+					genlmsg_cancel(skb, hdr);
+					goto out;
+				}
+				genlmsg_end(skb, hdr);
+			}
+			pos++;
+		}
+	}
+
+out:
+	cb->args[0] = pos;
+	return skb->len;
+}
+
+static int psnat_cmd_get_stats(struct sk_buff *skb, struct genl_info *info)
+{
+	struct net *net = genl_info_net(info);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_claim_table *claims = smp_load_acquire(&pnet->claims);
+	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
+	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
+	struct sk_buff *msg;
+	void *hdr;
+	u64 active, eim_active, ecmp_dsts;
+
+	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq,
+			  &psnat_family, 0, PSNAT_CMD_GET_STATS);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	active = claims ? (u64)atomic_read(&claims->active) : 0;
+	eim_active = eim ? (u64)atomic_read(&eim->active) : 0;
+	ecmp_dsts = ecmp ? (u64)atomic_read(&ecmp->dsts_active) : 0;
+
+	if (nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_SELECTED,
+			      (u64)atomic64_read(&pnet->stats.selected),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_PENDING_HITS,
+			      (u64)atomic64_read(&pnet->stats.pending_hits),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_RECHECK_HITS,
+			      (u64)atomic64_read(&pnet->stats.recheck_hits),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EXHAUSTED,
+			      (u64)atomic64_read(&pnet->stats.exhausted),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_BUDGET_MISS,
+			      (u64)atomic64_read(&pnet->stats.budget_miss),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_CLAIM_OVERFLOW,
+			      (u64)atomic64_read(&pnet->stats.claim_overflow),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_CLAIMS_REAPED,
+			      (u64)atomic64_read(&pnet->stats.claims_reaped),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_NAT_FAIL,
+			      (u64)atomic64_read(&pnet->stats.nat_fail),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ICMP_MAPPED,
+			      (u64)atomic64_read(&pnet->stats.icmp_mapped),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ACTIVE_CLAIMS,
+			      active, PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EXTENDED,
+			      (u64)atomic64_read(&pnet->stats.extended),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_HOOK_REGISTERED,
+			      READ_ONCE(pnet->hook_registered), PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EIM_HITS,
+			      (u64)atomic64_read(&pnet->stats.eim_hits),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EIM_MISSES,
+			      (u64)atomic64_read(&pnet->stats.eim_misses),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EIM_CONFLICTS,
+			      (u64)atomic64_read(&pnet->stats.eim_conflicts),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EIM_ACTIVE,
+			      eim_active, PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_EIM_EVICTIONS,
+			      (u64)atomic64_read(&pnet->stats.eim_evictions),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ECMP_HITS,
+			      (u64)atomic64_read(&pnet->stats.ecmp_hits),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ECMP_EXPLORES,
+			      (u64)atomic64_read(&pnet->stats.ecmp_explores),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ECMP_FALLBACKS,
+			      (u64)atomic64_read(&pnet->stats.ecmp_fallbacks),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ECMP_SAMPLES,
+			      (u64)atomic64_read(&pnet->stats.ecmp_samples),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ECMP_TIMEOUTS,
+			      (u64)atomic64_read(&pnet->stats.ecmp_timeouts),
+			      PSNAT_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, PSNAT_ATTR_STAT_ECMP_DSTS_ACTIVE,
+			      ecmp_dsts, PSNAT_ATTR_PAD)) {
+		genlmsg_cancel(msg, hdr);
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(msg, hdr);
+	return genlmsg_reply(msg, info);
+}
+
+static const struct genl_small_ops psnat_ops[] = {
+	{
+		.cmd	= PSNAT_CMD_SET_POLICY,
+		.doit	= psnat_cmd_set_policy,
+		.flags	= GENL_ADMIN_PERM,
+	},
+	{
+		.cmd	= PSNAT_CMD_DEL_POLICY,
+		.doit	= psnat_cmd_del_policy,
+		.flags	= GENL_ADMIN_PERM,
+	},
+	{
+		.cmd	= PSNAT_CMD_GET_POLICY,
+		.doit	= psnat_cmd_get_policy,
+		.dumpit	= psnat_cmd_dump_policy,
+	},
+	{
+		.cmd	= PSNAT_CMD_GET_POLICY_DETAIL,
+		.doit	= psnat_cmd_get_policy,
+		.flags	= GENL_ADMIN_PERM,
+	},
+	{
+		.cmd	= PSNAT_CMD_GET_STATS,
+		.doit	= psnat_cmd_get_stats,
+	},
+	{
+		.cmd	= PSNAT_CMD_DUMP_ECMP,
+		.dumpit	= psnat_cmd_dump_ecmp,
+	},
+};
+
+static struct genl_family psnat_family __ro_after_init = {
+	.name		= PSNAT_GENL_NAME,
+	.version	= PSNAT_GENL_VERSION,
+	.maxattr	= PSNAT_ATTR_MAX,
+	.policy		= psnat_policy,
+	.netnsok	= true,
+	.module		= THIS_MODULE,
+	.small_ops	= psnat_ops,
+	.n_small_ops	= ARRAY_SIZE(psnat_ops),
+};
+
+static int psnat_netdev_event(struct notifier_block *nb, unsigned long event,
+			     void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct net *net = dev_net(dev);
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_policy *old;
+
+	if (event != NETDEV_UNREGISTER && event != NETDEV_REGISTER &&
+	    event != NETDEV_CHANGENAME && event != NETDEV_CHANGEUPPER)
+		return NOTIFY_DONE;
+
+	if (event != NETDEV_UNREGISTER && !READ_ONCE(pnet->ecmp_hook_registered))
+		return NOTIFY_DONE;
+
+	mutex_lock(&pnet->lock);
+	if (event == NETDEV_UNREGISTER) {
+		old = psnat_policy_find_key_locked(pnet, true, dev->ifindex, NULL);
+		if (old) {
+			bool was_eim = old->flags & PSNAT_POLICY_F_EIM_UDP;
+			bool was_ecmp = old->flags & PSNAT_POLICY_F_ECMP;
+
+			list_del_rcu(&old->list);
+			pnet->policy_count--;
+			psnat_policy_gen_bump_locked(pnet);
+			kvfree_rcu(old, rcu);
+			/* Recheck for the last EIM/ECMP policy outside RTNL even if
+			 * other policies still need the NAT hook.
+			 */
+			if (!pnet->policy_count || was_eim || was_ecmp)
+				schedule_work(&pnet->unhook_work);
+		}
+#ifdef CONFIG_NETFILTER_INGRESS
+		psnat_ecmp_dev_hooks_prune_locked(net, pnet, dev);
+#endif
+		mutex_unlock(&pnet->lock);
+		return NOTIFY_DONE;
+	}
+#ifdef CONFIG_NETFILTER_INGRESS
+	if (event == NETDEV_REGISTER) {
+		if (psnat_ecmp_dev_needs_hook_locked(net, pnet, dev, NULL)) {
+			psnat_ecmp_dev_hook_attach_locked(net, pnet, dev);
+			psnat_ecmp_attach_lowers_locked(net, pnet, dev);
+		}
+	} else if (event == NETDEV_CHANGENAME || event == NETDEV_CHANGEUPPER) {
+		psnat_ecmp_dev_hooks_sync_locked(net, pnet);
+	}
+#endif
+	mutex_unlock(&pnet->lock);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block psnat_netdev_notifier = {
+	.notifier_call = psnat_netdev_event,
+};
+
+static int psnat_inetaddr_event(struct notifier_block *nb, unsigned long event,
+				void *ptr)
+{
+	const struct in_ifaddr *ifa = ptr;
+	struct net_device *dev;
+	struct psnat_net *pnet;
+	struct psnat_policy *pol;
+	bool flush_ecmp = false, flush_eim = false;
+
+	if (event != NETDEV_DOWN || !ifa || !ifa->ifa_dev || !ifa->ifa_dev->dev)
+		return NOTIFY_DONE;
+
+	dev = ifa->ifa_dev->dev;
+	pnet = net_generic(dev_net(dev), psnat_net_id);
+	/* Inbound flows can outlive their policy and the hooks. */
+	psnat_eif_flush_ip(dev_net(dev), pnet, ifa->ifa_local);
+	if (!READ_ONCE(pnet->hook_registered))
+		return NOTIFY_DONE;
+
+	rcu_read_lock();
+	pol = psnat_policy_match_dev_rcu(pnet, dev);
+	if (pol && (pol->flags & PSNAT_POLICY_F_MASQUERADE)) {
+		if (pol->flags & PSNAT_POLICY_F_ECMP)
+			flush_ecmp = true;
+		if (pol->flags & PSNAT_POLICY_F_EIM_UDP)
+			flush_eim = true;
+	}
+	rcu_read_unlock();
+
+	if (flush_ecmp)
+		psnat_ecmp_flush_ip(pnet, ifa->ifa_local);
+	if (flush_eim)
+		psnat_eim_flush_ip(pnet, ifa->ifa_local);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block psnat_inetaddr_notifier = {
+	.notifier_call = psnat_inetaddr_event,
+};
+
+static int __net_init psnat_net_init(struct net *net)
+{
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+
+	mutex_init(&pnet->lock);
+	INIT_LIST_HEAD(&pnet->policies);
+#ifdef CONFIG_NETFILTER_INGRESS
+	INIT_LIST_HEAD(&pnet->ecmp_dev_hooks);
+#endif
+	pnet->policy_gen = 1;
+	pnet->net = net;
+	INIT_WORK(&pnet->unhook_work, psnat_unhook_work);
+	INIT_DELAYED_WORK(&pnet->reaper, psnat_claim_reaper);
+	pnet->nat_hook.hook = psnat_hook;
+	pnet->nat_hook.pf = NFPROTO_IPV4;
+	pnet->nat_hook.hooknum = NF_INET_POST_ROUTING;
+	pnet->nat_hook.priority = NF_IP_PRI_NAT_SRC - 10;
+	pnet->nat_hook.priv = pnet;
+	pnet->dnat_hook.hook = psnat_eif_dnat;
+	pnet->dnat_hook.pf = NFPROTO_IPV4;
+	pnet->dnat_hook.hooknum = NF_INET_PRE_ROUTING;
+	/* Give explicit fw4 port forwards precedence. */
+	pnet->dnat_hook.priority = NF_IP_PRI_NAT_DST + 2;
+	pnet->dnat_hook.priv = pnet;
+	pnet->eif_hooks[0].hook = psnat_eif_local_in;
+	pnet->eif_hooks[0].pf = NFPROTO_IPV4;
+	pnet->eif_hooks[0].hooknum = NF_INET_LOCAL_IN;
+	pnet->eif_hooks[0].priority = NF_IP_PRI_FILTER - 1;
+	pnet->eif_hooks[0].priv = pnet;
+	pnet->eif_hooks[1].hook = psnat_eif_local_out;
+	pnet->eif_hooks[1].pf = NFPROTO_IPV4;
+	pnet->eif_hooks[1].hooknum = NF_INET_POST_ROUTING;
+	pnet->eif_hooks[1].priority = NF_IP_PRI_NAT_SRC + 1;
+	pnet->eif_hooks[1].priv = pnet;
+	pnet->ecmp_hook.hook = psnat_ecmp_in_hook;
+	pnet->ecmp_hook.pf = NFPROTO_IPV4;
+	pnet->ecmp_hook.hooknum = NF_INET_PRE_ROUTING;
+	pnet->ecmp_hook.priority = NF_IP_PRI_CONNTRACK + 1;
+	pnet->ecmp_hook.priv = pnet;
+	return 0;
+}
+
+static void __net_exit psnat_net_exit(struct net *net)
+{
+	struct psnat_net *pnet = net_generic(net, psnat_net_id);
+	struct psnat_policy *pol, *tmp;
+	bool had_hook;
+
+	cancel_work_sync(&pnet->unhook_work);
+	mutex_lock(&pnet->lock);
+	had_hook = pnet->hook_registered;
+	psnat_ecmp_dev_hooks_detach_all_locked(net, pnet);
+	if (pnet->ecmp_hook_registered) {
+		nf_unregister_net_hook(net, &pnet->ecmp_hook);
+		WRITE_ONCE(pnet->ecmp_hook_registered, false);
+	}
+	if (had_hook) {
+		nf_unregister_net_hooks(net, pnet->eif_hooks, ARRAY_SIZE(pnet->eif_hooks));
+		nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
+		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
+		WRITE_ONCE(pnet->hook_registered, false);
+	}
+	list_for_each_entry_safe(pol, tmp, &pnet->policies, list) {
+		list_del_rcu(&pol->list);
+		kvfree_rcu(pol, rcu);
+	}
+	pnet->policy_count = 0;
+	mutex_unlock(&pnet->lock);
+
+	synchronize_rcu();
+	WRITE_ONCE(pnet->reap_stop, true);
+	cancel_delayed_work_sync(&pnet->reaper);
+	psnat_claim_table_drain(pnet);
+	kvfree(pnet->claims);
+	pnet->claims = NULL;
+	psnat_eim_table_drain(pnet);
+	if (pnet->eim)
+		psnat_eif_sweep(pnet->eim, true, 0);
+	kvfree(pnet->eim);
+	pnet->eim = NULL;
+	psnat_ecmp_table_drain(pnet);
+	kvfree(pnet->ecmp);
+	pnet->ecmp = NULL;
+	if (had_hook)
+		nf_ct_netns_put(net, NFPROTO_IPV4);
+}
+
+static struct pernet_operations psnat_net_ops = {
+	.init	= psnat_net_init,
+	.exit	= psnat_net_exit,
+	.id	= &psnat_net_id,
+	.size	= sizeof(struct psnat_net),
+};
+
+static int __init psnat_init(void)
+{
+	int err;
+
+	err = register_pernet_subsys(&psnat_net_ops);
+	if (err)
+		return err;
+
+	err = nf_nat_masquerade_inet_register_notifiers();
+	if (err)
+		goto err_pernet;
+
+	err = register_netdevice_notifier(&psnat_netdev_notifier);
+	if (err)
+		goto err_masq;
+
+	err = register_inetaddr_notifier(&psnat_inetaddr_notifier);
+	if (err)
+		goto err_netdev;
+
+	err = genl_register_family(&psnat_family);
+	if (err)
+		goto err_inetaddr;
+
+	return 0;
+
+err_inetaddr:
+	unregister_inetaddr_notifier(&psnat_inetaddr_notifier);
+err_netdev:
+	unregister_netdevice_notifier(&psnat_netdev_notifier);
+err_masq:
+	nf_nat_masquerade_inet_unregister_notifiers();
+err_pernet:
+	unregister_pernet_subsys(&psnat_net_ops);
+	rcu_barrier();
+	return err;
+}
+
+static void __exit psnat_exit(void)
+{
+	genl_unregister_family(&psnat_family);
+	unregister_inetaddr_notifier(&psnat_inetaddr_notifier);
+	unregister_netdevice_notifier(&psnat_netdev_notifier);
+	nf_nat_masquerade_inet_unregister_notifiers();
+	unregister_pernet_subsys(&psnat_net_ops);
+	rcu_barrier();
+}
+
+module_init(psnat_init);
+module_exit(psnat_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Policy & ECMP-aware IPv4 source NAT (MAP-E, PPPoE, Masquerade, EIM)");

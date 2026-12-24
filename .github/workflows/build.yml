@@ -71,6 +71,7 @@ jobs:
           name: ${{ matrix.arch }}-packages
           path: |
             bin/packages/*/qaz69s/
+            bin/targets/*/*/packages/kmod-psnat-*.apk
             logs/
           if-no-files-found: warn
 
