@@ -46,8 +46,6 @@ start_service() {
 	[ -n "$custom_ipv4" ] && procd_append_param command --custom-ipv4 "$custom_ipv4"
 	[ -n "$custom_ipv6" ] && procd_append_param command --custom-ipv6 "$custom_ipv6"
 
-	[ -n "$cf_client_id" ]     && procd_append_param command --cf-access-client-id "$cf_client_id"
-	[ -n "$cf_client_secret" ] && procd_append_param command --cf-access-client-secret "$cf_client_secret"
 
 	[ "$info_report_interval" != "5" ] && procd_append_param command --info-report-interval "$info_report_interval"
 	[ "$max_retries" != "3" ]          && procd_append_param command --max-retries "$max_retries"

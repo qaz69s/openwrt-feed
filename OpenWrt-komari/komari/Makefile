@@ -4,10 +4,10 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME    := komari
-PKG_VERSION := 0.1.34
+PKG_VERSION := 1.7.0
 PKG_RELEASE := 1
 
-PKG_SOURCE_URL:=https://github.com/luodaoyi/komari-zig-agent/releases/download/v$(PKG_VERSION)/
+PKG_SOURCE_URL:=https://github.com/komari-monitor/komari-agent/releases/download/$(PKG_VERSION)/
 PKG_HASH:=skip
 
 # 架构映射：OpenWrt ARCH → release 文件名后缀
@@ -35,7 +35,7 @@ else
   PKG_SOURCE:=komari-agent-linux-$(ARCH)
 endif
 
-PKG_MAINTAINER := luodaoyi <https://github.com/luodaoyi/komari-zig-agent>
+PKG_MAINTAINER := luodaoyi <https://github.com/komari-monitor/komari-agent>
 PKG_LICENSE    := GPL-3.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -54,7 +54,7 @@ define Package/komari
   CATEGORY  := Network
   SUBMENU   := Web Servers/Proxies
   TITLE     := Komari Agent（服务器监控探针，zig 版）
-  URL       := https://github.com/luodaoyi/komari-zig-agent
+  URL       := https://github.com/komari-monitor/komari-agent
 endef
 
 define Package/komari/description
