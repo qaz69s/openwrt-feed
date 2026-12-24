@@ -4,6 +4,7 @@
 set -euo pipefail
 A="$1"                                   # e.g. x86_64 / aarch64_cortex-a53
 SRC="bin/packages/$A/qaz69s"
+SDKV="${FULL##*-}"                       # SDK OpenWrt version, e.g. 25.12.7 (kmods only match this kernel)
 OUT="out"; rm -rf "$OUT"
 GH="https://api.github.com"
 AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
@@ -47,10 +48,15 @@ for V in $VERS; do
 		rm -f "$D"/packages.adb "$D"/vmlinux-btf-*.apk "$D"/luci-app-nikki-concord-*.apk
 		for P in $PACKAGES; do
 			rm -f "$D/$P"-[0-9]*.apk
+			case "$P" in psnat) rm -f "$D"/psnat-ctl-[0-9]*.apk "$D"/kmod-psnat-[0-9]*.apk ;; esac
 			case "$P" in luci-app-*) rm -f "$D/luci-i18n-${P#luci-app-}"-*.apk ;; esac
 		done
 	fi
 	cp "$SRC"/*.apk "$D"/
+	# kernel modules land in bin/targets/, and are tied to the SDK's exact kernel
+	if [ "$V" = "$SDKV" ]; then
+		for k in bin/targets/*/*/packages/kmod-psnat-[0-9]*.apk; do [ -f "$k" ] && cp "$k" "$D"/; done
+	fi
 	U=$(jq -r --arg s "-$A-openwrt-$V.apk" '[.[].assets[] | select(.name|endswith($s))][0].browser_download_url // empty' /tmp/btf.json)
 	if [ -n "$U" ]; then curl -sL -o "$D/$(basename "$U")" "$U"; else echo "vmlinux-btf: none for $V/$A"; fi
 	if [ -f /tmp/nikki.apk ]; then N=$(basename "$NURL"); cp /tmp/nikki.apk "$D/${N/_x86_64.apk/.apk}"; fi  # index expects name-ver.apk, no arch suffix
