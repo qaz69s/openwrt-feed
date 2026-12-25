@@ -3,11 +3,11 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 # Vendored from https://github.com/JohnsonRan/openwrt-psnat
-# upstream commit d05e3dc3480bf7be91230e6f29af5f9d8f03d08b (v0.8.0)
+# upstream commit 46de3ae68d08a90b0fc288f513a69c8508fc2269 (v0.9.0)
 # src/ = kernel/{psnat.c,psnat_uapi.h,selector.h} + tools/psnat-ctl.c
 
 PKG_NAME:=psnat
-PKG_VERSION:=0.8.0
+PKG_VERSION:=0.9.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_EXTMOD_SUBDIRS:=kmod
