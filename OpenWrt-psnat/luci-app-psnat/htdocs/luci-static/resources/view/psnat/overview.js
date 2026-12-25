@@ -11,6 +11,23 @@
 var STATUS_SCRIPT = '/usr/libexec/psnat-status';
 var APPLY_SCRIPT = '/usr/libexec/psnat-apply';
 var POLL_INTERVAL = 5;
+var PREF_KEY = 'luci-app-psnat.view';
+
+function loadPrefs() {
+	try {
+		return JSON.parse(window.localStorage.getItem(PREF_KEY) || '{}') || {};
+	} catch (e) {
+		return {};
+	}
+}
+
+function savePref(key, value) {
+	try {
+		var prefs = loadPrefs();
+		prefs[key] = value;
+		window.localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+	} catch (e) {}
+}
 
 var callUciCommit = rpc.declare({
 	object: 'uci',
@@ -118,6 +135,13 @@ return view.extend({
 
 	render: function(results) {
 		var self = this;
+		var prefs = loadPrefs();
+		if (prefs.tab === 'status' || prefs.tab === 'config')
+			this.activeTab = prefs.tab;
+		if (prefs.proto === 'all' || prefs.proto === 'tcp' || prefs.proto === 'udp')
+			this.protoFilter = prefs.proto;
+		if (prefs.sort === 'hits' || prefs.sort === 'gain')
+			this.sortBy = prefs.sort;
 		this.lastData = results[1];
 		var services = results[2] || {};
 
@@ -277,6 +301,9 @@ return view.extend({
 			};
 			poll.add(self.pollFn, POLL_INTERVAL);
 
+			if (self.activeTab === 'status')
+				self.switchTab('status', configBtn, statusBtn, mapNode, statusPane);
+
 			return E('div', {}, [
 				E('style', {}, VIEW_CSS),
 				E('div', { 'class': 'psnat-tabs' }, [ configBtn, statusBtn ]),
@@ -289,6 +316,7 @@ return view.extend({
 	switchTab: function(tab, configBtn, statusBtn, mapNode, statusPane) {
 		var self = this;
 		this.activeTab = tab;
+		savePref('tab', tab);
 		configBtn.classList.toggle('active', tab === 'config');
 		statusBtn.classList.toggle('active', tab === 'status');
 		mapNode.classList.toggle('psnat-hidden', tab !== 'config');
@@ -461,6 +489,7 @@ return view.extend({
 				'style': 'width:auto',
 				'change': function(ev) {
 					self.protoFilter = ev.target.value;
+					savePref('proto', self.protoFilter);
 					self.renderStatus(self.lastData);
 				}
 			}, [
@@ -473,6 +502,7 @@ return view.extend({
 				'style': 'width:auto',
 				'change': function(ev) {
 					self.sortBy = ev.target.value;
+					savePref('sort', self.sortBy);
 					self.renderStatus(self.lastData);
 				}
 			}, [
@@ -532,29 +562,39 @@ return view.extend({
 		L.dom.content(pane, nodes);
 	},
 
+	notify: function(msg, type) {
+		ui.addNotification(null, E('p', { 'class': 'psnat-pre' }, [ txt(msg) ]), type);
+		window.scrollTo(0, 0);
+	},
+
 	handleSaveApply: function(ev) {
 		var self = this;
+		ui.showModal(null, [
+			E('p', { 'class': 'spinning' }, [ txt(_('Applying PSNAT policies…')) ])
+		]);
 		return this.handleSave(ev).then(function() {
 			return callUciCommit('psnat');
 		}).then(function(commitRes) {
 			if (commitRes !== undefined && commitRes !== null && commitRes !== 0)
 				return Promise.reject(new Error(fmt(_('UCI commit failed (%s).'), String(commitRes))));
-			return fs.exec(APPLY_SCRIPT, []);
+			/* Committed: drop the stale header badge. */
+			return L.resolveDefault(ui.changes.init(), null).then(function() {
+				return fs.exec(APPLY_SCRIPT, []);
+			});
 		}).then(function(res) {
-			if (!res || res.code !== 0) {
-				var msg = (res && (res.stderr || res.stdout)) || _('Failed to apply PSNAT policies.');
-				ui.addNotification(null, E('p', { 'class': 'psnat-pre' }, [ txt(msg) ]), 'error');
-			} else {
-				ui.addNotification(null, E('p', {}, [ txt(_('PSNAT policies applied.')) ]), 'info');
-			}
+			ui.hideModal();
+			if (!res || res.code !== 0)
+				self.notify((res && (res.stderr || res.stdout)) || _('Failed to apply PSNAT policies.'), 'error');
+			else
+				self.notify(_('PSNAT policies applied.'), 'info');
 			return fetchStatus().then(function(data) {
 				self.lastData = data;
 				self.renderStatus(data);
 			});
 		}).catch(function(err) {
-			ui.addNotification(null, E('p', { 'class': 'psnat-pre' }, [
-				txt(String(err && err.message || err || _('Failed to apply PSNAT policies.')))
-			]), 'error');
+			ui.hideModal();
+			L.resolveDefault(ui.changes.init(), null);
+			self.notify(String(err && err.message || err || _('Failed to apply PSNAT policies.')), 'error');
 		});
 	}
 });

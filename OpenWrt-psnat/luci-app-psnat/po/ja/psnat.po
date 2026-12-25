@@ -275,3 +275,6 @@ msgstr "追跡中の ECMP 宛先の取得に失敗しました。"
 
 msgid "UCI commit failed (%s)."
 msgstr "UCI のコミットに失敗しました（%s）。"
+
+msgid "Applying PSNAT policies…"
+msgstr "PSNAT ポリシーを適用しています…"

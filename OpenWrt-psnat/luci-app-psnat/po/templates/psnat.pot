@@ -273,3 +273,6 @@ msgstr ""
 
 msgid "UCI commit failed (%s)."
 msgstr ""
+
+msgid "Applying PSNAT policies…"
+msgstr ""

@@ -275,3 +275,6 @@ msgstr "查询已跟踪的 ECMP 目标失败。"
 
 msgid "UCI commit failed (%s)."
 msgstr "提交 UCI 配置失败（%s）。"
+
+msgid "Applying PSNAT policies…"
+msgstr "正在应用 PSNAT 策略…"
