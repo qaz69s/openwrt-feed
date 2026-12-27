@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# 读取面板 API 设置：config.dae 里自带 api { } 块时以它为准，否则用 UCI（init 据此生成 api.dae）。
+# 设置变量：API_SRC(config|uci) API_ENABLED(0|1) API_LISTEN API_SECRET API_UI
+# 用法：. /usr/share/joey/api.sh; joey_api_conf
+
+joey_api_clean() { # 只保留 dae 接受的字符：可见 ASCII，去掉逗号与引号
+	printf '%s' "$1" | LC_ALL=C tr -cd '!-~' | LC_ALL=C tr -d ",'\""
+}
+
+joey_api_conf() {
+	local cfg block v
+	. /lib/functions.sh
+	config_load joey
+	config_get cfg settings config_file '/etc/joey/config.dae'
+
+	block=""
+	[ -f "$cfg" ] && block="$(awk '
+		/^[[:space:]]*api[[:space:]]*\{/ { f = 1; next }
+		f && /^[[:space:]]*\}/ { exit }
+		f { print }' "$cfg" 2>/dev/null)"
+
+	if [ -n "$block" ] || { [ -f "$cfg" ] && grep -Eq '^[[:space:]]*api[[:space:]]*\{' "$cfg"; }; then
+		API_SRC=config
+		_v() { printf '%s\n' "$block" | sed -E 's/[[:space:]]+#.*$//' | \
+			sed -n -E "s/^[[:space:]]*$1[[:space:]]*:[[:space:]]*//p" | tail -n 1 | \
+			sed -E "s/^['\"]//; s/['\"][[:space:]]*$//; s/[[:space:]]+$//"; }
+		v="$(_v enabled)"; case "$v" in true|1|yes|on) API_ENABLED=1 ;; *) API_ENABLED=0 ;; esac
+		API_LISTEN="$(_v listen)"; [ -n "$API_LISTEN" ] || API_LISTEN='127.0.0.1:9527'
+		API_SECRET="$(_v secret)"
+		API_UI="$(_v ui)"
+	else
+		API_SRC=uci
+		config_get_bool API_ENABLED settings api_enabled 0
+		config_get API_LISTEN settings api_listen '0.0.0.0:9527'
+		config_get API_SECRET settings api_secret ''
+		config_get API_UI     settings api_ui     '/usr/share/joey/zashboard'
+		API_SECRET="$(joey_api_clean "$API_SECRET")"
+	fi
+}

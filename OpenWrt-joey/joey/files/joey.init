@@ -10,6 +10,7 @@ readonly NAME="joey"
 readonly PROG="/usr/bin/dae"
 readonly LOG="/var/log/joey.log"
 readonly SELECTION="/usr/share/joey/selection.sh"
+. /usr/share/joey/api.sh
 
 EXTRA_COMMANDS="hot_reload"
 EXTRA_HELP="        hot_reload   Hot-reload $NAME config (no traffic interruption)"
@@ -51,6 +52,15 @@ _gen_api_config() {
 		: > "$api_file" 2>/dev/null
 		chmod 0600 "$api_file" 2>/dev/null
 		return 0
+	fi
+
+	# 清洗令牌：手机输入法常把引号变成中文引号‘’、或带空格，dae 会因此拒绝启动
+	local clean
+	clean="$(joey_api_clean "$secret")"
+	if [ "$clean" != "$secret" ]; then
+		echo "[joey] WARN: api_secret had invalid characters (quotes/spaces/non-ASCII); cleaned" >> "$LOG"
+		secret="$clean"
+		uci -q set "$NAME.settings.api_secret=$secret" && uci -q commit "$NAME"
 	fi
 
 	# ② 令牌只来自用户设置（uci joey.settings.api_secret），绝不自动生成。
@@ -122,7 +132,8 @@ start_service() {
 	procd_close_instance
 
 	# 节点选择持久化：API 开着（api.dae 非空）才需要
-	if [ -s "$(dirname "$config_file")/api.dae" ] && [ -x "$SELECTION" ]; then
+	joey_api_conf
+	if [ "$API_ENABLED" = 1 ] && [ -n "$API_SECRET" ] && [ -x "$SELECTION" ]; then
 		procd_open_instance "selection"
 			procd_set_param command "$SELECTION" keep
 			procd_set_param respawn 3600 5 0

@@ -130,7 +130,7 @@ PANEL_UI_DEFAULT="/usr/share/joey/zashboard"
 
 # getPanelInfo: UCI 状态 + 面板文件是否就位 + 主配置是否已 include api.dae
 _panel_info() {
-	local enabled listen secret ui cfg host port has_ui=0 has_inc=0 running=0 listening=0
+	local enabled listen secret ui cfg host port has_ui=0 has_inc=0 running=0 listening=0 has_inc_override=0
 
 	config_load "$NAME"
 	config_get_bool enabled settings api_enabled 0
@@ -138,11 +138,20 @@ _panel_info() {
 	config_get secret  settings api_secret  ''
 	config_get ui      settings api_ui      "$PANEL_UI_DEFAULT"
 	config_get cfg     settings config_file '/etc/joey/config.dae'
+	# config.dae 自带 api { } 时以它为准（令牌直接写在配置里，不再弹窗）
+	if [ -f /usr/share/joey/api.sh ]; then
+		. /usr/share/joey/api.sh
+		joey_api_conf
+		enabled="$API_ENABLED"; listen="$API_LISTEN"; secret="$API_SECRET"
+		[ -n "$API_UI" ] && ui="$API_UI"
+		[ "$API_SRC" = config ] && has_inc_override=1
+	fi
 
 	host="${listen%:*}"
 	port="${listen##*:}"
 	[ -f "$ui/index.html" ] && has_ui=1
 	[ -f "$cfg" ] && grep -Eq '^[[:space:]]*api\.dae' "$cfg" 2>/dev/null && has_inc=1
+	[ "$has_inc_override" = 1 ] && has_inc=1
 	is_running "$NAME" && running=1
 	# 真正检查 API 端口是否在监听，而不是只看 UCI
 	if [ "$running" = 1 ]; then

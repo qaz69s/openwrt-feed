@@ -17,12 +17,14 @@ INTERVAL=30
 
 log() { echo "[joey-selection] $*" >> "$LOG"; }
 
+. /usr/share/joey/api.sh
+
 load_api() {
-	local listen host port
-	config_load joey
-	config_get listen settings api_listen '0.0.0.0:9527'
-	config_get SECRET settings api_secret ''
-	host="${listen%:*}"; port="${listen##*:}"
+	local host port
+	joey_api_conf
+	[ "$API_ENABLED" = 1 ] || return 1
+	SECRET="$API_SECRET"
+	host="${API_LISTEN%:*}"; port="${API_LISTEN##*:}"
 	case "$host" in
 		0.0.0.0|'') host=127.0.0.1 ;;
 		'[::]'|::) host='[::1]' ;;

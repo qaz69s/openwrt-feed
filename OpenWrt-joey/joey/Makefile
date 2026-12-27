@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey
 PKG_VERSION:=2.1.2
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
@@ -97,6 +97,7 @@ define Package/joey/install
 
 	$(INSTALL_DIR) $(1)/usr/share/joey
 	$(INSTALL_BIN) $(CURDIR)/files/joey.selection $(1)/usr/share/joey/selection.sh
+	$(INSTALL_DATA) $(CURDIR)/files/joey.api $(1)/usr/share/joey/api.sh
 
 	$(INSTALL_DIR) $(1)/usr/share/dae
 	$(LN) ../v2ray/geoip.dat $(1)/usr/share/dae/geoip.dat
