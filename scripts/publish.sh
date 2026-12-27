@@ -58,7 +58,10 @@ for V in $VERS; do
 		for k in bin/targets/*/*/packages/kmod-psnat-[0-9]*.apk; do [ -f "$k" ] && cp "$k" "$D"/; done
 	fi
 	U=$(jq -r --arg s "-$A-openwrt-$V.apk" '[.[].assets[] | select(.name|endswith($s))][0].browser_download_url // empty' /tmp/btf.json)
-	if [ -n "$U" ]; then curl -sL -o "$D/$(basename "$U")" "$U"; else echo "vmlinux-btf: none for $V/$A"; fi
+	if [ -n "$U" ]; then
+		B=$(basename "$U"); B="${B%-$A-openwrt-$V.apk}.apk"   # index expects name-ver.apk, no arch/openwrt suffix
+		curl -sL -f -o "$D/$B" "$U" || { echo "vmlinux-btf: download failed $U"; rm -f "$D/$B"; }
+	else echo "vmlinux-btf: none for $V/$A"; fi
 	if [ -f /tmp/nikki.apk ]; then N=$(basename "$NURL"); cp /tmp/nikki.apk "$D/${N/_x86_64.apk/.apk}"; fi  # index expects name-ver.apk, no arch suffix
 	( cd "$D"
 	  for p in *.apk; do /tmp/apk adbsign --allow-untrusted --sign-key /tmp/qaz69s-key.pem "$p" >/dev/null 2>&1 || true; done
