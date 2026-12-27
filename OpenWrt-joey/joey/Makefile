@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey
 PKG_VERSION:=2.1.2
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
@@ -43,7 +43,7 @@ define Package/joey
   URL:=https://github.com/daeuniverse/dae
   # Requires KERNEL_DEBUG_INFO_BTF and KERNEL_BPF_EVENTS
   DEPENDS:=$(GO_ARCH_DEPENDS) $(BPF_DEPENDS) \
-    +ca-bundle +kmod-sched-core +kmod-sched-bpf \
+    +ca-bundle +curl +jsonfilter +kmod-sched-core +kmod-sched-bpf \
     +kmod-veth +v2ray-geoip +v2ray-geosite
 endef
 
@@ -94,6 +94,9 @@ define Package/joey/install
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(CURDIR)/files/joey.init $(1)/etc/init.d/joey
+
+	$(INSTALL_DIR) $(1)/usr/share/joey
+	$(INSTALL_BIN) $(CURDIR)/files/joey.selection $(1)/usr/share/joey/selection.sh
 
 	$(INSTALL_DIR) $(1)/usr/share/dae
 	$(LN) ../v2ray/geoip.dat $(1)/usr/share/dae/geoip.dat

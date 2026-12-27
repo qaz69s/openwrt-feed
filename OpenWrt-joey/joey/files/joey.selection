@@ -1,0 +1,122 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# 节点选择持久化：dae 原生 API 的组选择（select 组的选择 / 自动组的 pin）只在内存，
+# reload 或重启就丢。这里常驻轮询：
+#   - 发现新的 generation（启动、reload、热重载）→ 按 /etc/joey/selection.list 恢复
+#   - 否则把当前选择与文件比较，有变化才写（省闪存）
+# 文件每行：<group_id> <tcp|udp|both> <member_id>（组/成员 ID 跨 reload 稳定）
+#
+# usage: joey.selection keep | save | restore
+
+STATE="/etc/joey/selection.list"
+LOG="/var/log/joey.log"
+INTERVAL=30
+
+. /lib/functions.sh
+
+log() { echo "[joey-selection] $*" >> "$LOG"; }
+
+load_api() {
+	local listen host port
+	config_load joey
+	config_get listen settings api_listen '0.0.0.0:9527'
+	config_get SECRET settings api_secret ''
+	host="${listen%:*}"; port="${listen##*:}"
+	case "$host" in
+		0.0.0.0|'') host=127.0.0.1 ;;
+		'[::]'|::) host='[::1]' ;;
+		*:*) case "$host" in \[*) ;; *) host="[$host]" ;; esac ;;
+	esac
+	BASE="http://$host:$port/api/v1"
+	[ -n "$SECRET" ]
+}
+
+api() { # api METHOD PATH [BODY]
+	if [ -n "$3" ]; then
+		curl -s -f --max-time 5 -X "$1" -H "Authorization: Bearer $SECRET" \
+			-H 'Content-Type: application/json' -d "$3" "$BASE$2"
+	else
+		curl -s -f --max-time 5 -X "$1" -H "Authorization: Bearer $SECRET" "$BASE$2"
+	fi
+}
+
+generation() {
+	jsonfilter -s "$(api GET /runtime)" -e '@.generation.active_id' 2>/dev/null
+}
+
+# 输出当前「用户选的」选择：select 组的 runtime 选择、自动组的 override(pin)
+snapshot() {
+	local groups gid g kind ts tm us um
+	groups="$(api GET /groups)" || return 1
+	for gid in $(jsonfilter -s "$groups" -e '@[*].id' 2>/dev/null); do
+		g="$(api GET "/groups/$gid")" || continue
+		kind=; ts=; tm=; us=; um=
+		eval "$(jsonfilter -s "$g" \
+			-e 'kind=@.policy.kind' \
+			-e 'ts=@.runtime.selection.tcp.source' -e 'tm=@.runtime.selection.tcp.member_id' \
+			-e 'us=@.runtime.selection.udp.source' -e 'um=@.runtime.selection.udp.member_id' 2>/dev/null)"
+		keep_t=0; keep_u=0
+		[ "$ts" = override ] || { [ "$kind" = selector ] && [ "$ts" = runtime ]; } && [ -n "$tm" ] && keep_t=1
+		[ "$us" = override ] || { [ "$kind" = selector ] && [ "$us" = runtime ]; } && [ -n "$um" ] && keep_u=1
+		if [ $keep_t = 1 ] && [ $keep_u = 1 ] && [ "$tm" = "$um" ]; then
+			echo "$gid both $tm"
+		else
+			[ $keep_t = 1 ] && echo "$gid tcp $tm"
+			[ $keep_u = 1 ] && echo "$gid udp $um"
+		fi
+	done
+	return 0
+}
+
+save() {
+	local cur
+	cur="$(snapshot)" || return 1
+	[ -f "$STATE" ] && [ "$cur" = "$(cat "$STATE")" ] && return 0
+	if [ -z "$cur" ]; then
+		[ -f "$STATE" ] && rm -f "$STATE"
+	else
+		printf '%s\n' "$cur" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+	fi
+	log "saved $(echo "$cur" | grep -c .) selection(s)"
+}
+
+restore() {
+	local gid net mid n=0
+	[ -s "$STATE" ] || return 0
+	while read -r gid net mid; do
+		[ -n "$mid" ] || continue
+		if api PUT "/groups/$gid/selection" "{\"member_id\":\"$mid\",\"network\":\"$net\"}" >/dev/null; then
+			n=$((n + 1))
+		else
+			log "restore failed: $gid $net $mid (group/node gone?)"
+		fi
+	done < "$STATE"
+	log "restored $n selection(s)"
+}
+
+keep() {
+	local last="" gen
+	while :; do
+		if load_api && gen="$(generation)" && [ -n "$gen" ]; then
+			if [ "$gen" != "$last" ]; then
+				# 新 generation：引擎刚启动或刚 reload，选择已清空 → 恢复，不要用空状态覆盖文件
+				sleep 3
+				restore
+				last="$gen"
+			else
+				save
+			fi
+			sleep "$INTERVAL"
+		else
+			sleep 5
+		fi
+	done
+}
+
+case "$1" in
+	keep)    keep ;;
+	save)    load_api && save ;;
+	restore) load_api && restore ;;
+	*) echo "usage: $0 keep|save|restore" >&2; exit 1 ;;
+esac
