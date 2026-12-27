@@ -30,7 +30,7 @@ _gen_api_config() {
 	config_get_bool enabled settings api_enabled 0
 	config_get listen    settings api_listen  '0.0.0.0:9527'
 	config_get secret    settings api_secret  ''
-	config_get ui        settings api_ui      ''
+	config_get ui        settings api_ui      '/usr/share/joey/zashboard'
 
 	dir="$(dirname "$cfg")"
 	api_file="$dir/api.dae"

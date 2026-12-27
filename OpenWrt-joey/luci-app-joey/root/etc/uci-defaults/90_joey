@@ -14,6 +14,17 @@ chmod 0600 /etc/joey/config.dae 2>/dev/null || true
 [ -f /etc/joey/api.dae ] || : > /etc/joey/api.dae 2>/dev/null
 chmod 0600 /etc/joey/api.dae 2>/dev/null || true
 
+# 面板前端改为 joey-zashboard 包自带（/usr/share/joey/zashboard），不再下载 doona。
+# 老配置里 api_ui 指向 /etc/joey/doona 或留空 → 改到新路径，并删掉旧 doona 省闪存。
+ui="$(uci -q get joey.settings.api_ui)"
+case "$ui" in
+	''|/etc/joey/doona|/etc/joey/doona/)
+		uci -q set joey.settings.api_ui='/usr/share/joey/zashboard'
+		uci -q commit joey
+		;;
+esac
+rm -rf /etc/joey/doona /tmp/joey_dashboard_download.* 2>/dev/null
+
 # Restart rpcd so the new ACL / helper are picked up immediately
 /etc/init.d/rpcd restart
 

@@ -19,40 +19,47 @@ var setInitAction = rpc.declare({ object: 'luci.' + NAME, method: 'setInitAction
 var getPanelInfo  = rpc.declare({ object: 'luci.' + NAME, method: 'getPanelInfo', expect: {} });
 var setPanelState = rpc.declare({ object: 'luci.' + NAME, method: 'setPanelState', params: ['enabled'], expect: { result: false } });
 var addPanelInc   = rpc.declare({ object: 'luci.' + NAME, method: 'addPanelInclude', expect: { result: false } });
-var installPanel  = rpc.declare({ object: 'luci.' + NAME, method: 'installPanel', params: ['url'], expect: { result: false } });
-var installStatus = rpc.declare({ object: 'luci.' + NAME, method: 'getPanelInstallStatus', expect: { status: 'IDLE', log: '' } });
 var setPanelSecret = rpc.declare({ object: 'luci.' + NAME, method: 'setPanelSecret', params: ['secret'], expect: { result: false } });
 
-/* ── 面板：照 luci-app-horse，点按钮直接从后台开新网页（不占 tab、不占菜单） ──
- * 就绪 → window.open(dae 托管的 /ui/)
- * 未就绪 → 就地引导（启用 API / 补 include / 下载面板），全程在按钮里完成
+/* ── 面板：点按钮直接从后台开新网页（不占 tab、不占菜单） ──
+ * 前端是 joey-zashboard 包自带的 zashboard（/usr/share/joey/zashboard），由 dae 原生 API 在 /ui/ 同源托管。
+ * 就绪 → window.open(/ui/#/setup?hostname=..&port=..&type=dae&secret=..)，zashboard 自动添加并切到这个 dae 后端
+ * 未就绪 → 就地引导（补 include / 填令牌 / 启用 API），全程在按钮里完成
  */
-var DOONA_REPO = 'https://github.com/Zakkaus/doona';
-
-function panelBase(info) {
-	var host = info.host || '', port = info.port || '9527';
+function panelHost(info) {
+	var host = info.host || '';
 
 	if (!host || host === '0.0.0.0' || host === '::' || host === '[::]')
 		host = window.location.hostname;
-	if (host.indexOf(':') !== -1 && host.charAt(0) !== '[')
-		host = '[' + host + ']';
+	return host.replace(/^\[|\]$/g, '');
+}
 
-	return 'http://' + host + ':' + port;
+function panelUrl(info) {
+	var host = panelHost(info), port = info.port || '9527';
+	var hostInUrl = host.indexOf(':') !== -1 ? '[' + host + ']' : host;
+	var q = 'hostname=' + encodeURIComponent(host) +
+		'&port=' + encodeURIComponent(port) +
+		'&type=dae&protocol=http&label=joey';
+
+	if (info.secret)
+		q += '&secret=' + encodeURIComponent(info.secret);
+
+	return 'http://' + hostInUrl + ':' + port + '/ui/#/setup?' + q;
 }
 
 function panelReady(info) {
-	return !!(info && info.enabled && info.running && info.has_include && info.has_ui);
+	return !!(info && info.enabled && info.running && info.has_include && info.has_ui && info.has_secret && info.listening);
 }
 
-/* 服务重启后等 API 监听起来，最多 ~12s */
+/* 服务重启后等 API 真正监听起来，最多 ~12s */
 function openWhenReady(tries) {
 	return L.resolveDefault(getPanelInfo(), {}).then(function (info) {
 		if (panelReady(info)) {
-			window.open(panelBase(info) + '/ui/', '_blank');
+			window.open(panelUrl(info), '_blank');
 			return true;
 		}
 		if (tries <= 0) {
-			alert(_('joey 还没就绪（面板后端要重启后才监听），过几秒再点「面板」。'));
+			alert(_('面板后端还没监听（重启后需要几秒），过几秒再点「面板」。'));
 			return false;
 		}
 		return new Promise(function (resolve) { setTimeout(resolve, 1500); })
@@ -60,35 +67,7 @@ function openWhenReady(tries) {
 	});
 }
 
-/* 下载 doona 面板文件，轮询后端下载状态 */
-function installDashboard(info) {
-	var ui = info.ui || '/etc/joey/doona';
-
-	if (!confirm(_('面板文件未安装（%s）。现在从 GitHub 下载 doona 面板？\n\n若卡住可在命令行用镜像重试：\n%s').format(ui, '/usr/share/joey/download_dashboard.sh https://ghfast.top/https://github.com/Zakkaus/doona')))
-		return Promise.resolve(false);
-
-	return installPanel(DOONA_REPO).then(function (ok) {
-		if (!ok) { alert(_('提交下载任务失败')); return false; }
-
-		return new Promise(function (resolve) {
-			var tries = 0;
-			var tick = function () {
-				L.resolveDefault(installStatus(), {}).then(function (s) {
-					if (s.status === 'SUCCESS') { resolve(true); return; }
-					if (s.status === 'FAILED' || ++tries > 60) {
-						alert(_('下载失败。可改镜像重试：\n%s').format('/usr/share/joey/download_dashboard.sh https://ghfast.top/https://github.com/Zakkaus/doona'));
-						resolve(false);
-						return;
-					}
-					setTimeout(tick, 2000);
-				}, function () { setTimeout(tick, 2000); });
-			};
-			setTimeout(tick, 1500);
-		});
-	});
-}
-
-/* 令牌完全由用户提供（LuCI 不再自动生成），没设过就在这里填 */
+/* 令牌完全由用户提供（LuCI 不自动生成），没设过就在这里填 */
 function askToken() {
 	var token = prompt(_('面板令牌（Bearer Token）\n\n填你自己定的那串（可见字符，不能有空格或逗号）。\n留空 = 取消。'));
 
@@ -107,9 +86,9 @@ function askToken() {
 
 function openPanel() {
 	return L.resolveDefault(getPanelInfo(), {}).then(function (info) {
-		/* ① 就绪：直接开新网页（和 honk 一致） */
+		/* ① 就绪：直接开新网页 */
 		if (panelReady(info)) {
-			window.open(panelBase(info) + '/ui/', '_blank');
+			window.open(panelUrl(info), '_blank');
 			return;
 		}
 
@@ -118,16 +97,20 @@ function openPanel() {
 			return;
 		}
 
+		if (!info.has_ui) {
+			alert(_('面板文件不存在（%s）。请安装 joey-zashboard 包：apk add joey-zashboard').format(info.ui || '/usr/share/joey/zashboard'));
+			return;
+		}
+
 		var changed = false;
 
-		/* ② 主配置缺 include api.dae → 补写（conffile 升级不会自动改） */
+		/* ② 主配置缺 include api.dae → 补写（conffile 升级不会自动改；会重启） */
 		var step = Promise.resolve(true);
 		if (!info.has_include) {
 			if (!confirm(_('主配置里没有 include api.dae，面板配置不会生效。现在补上？')))
 				return;
 			step = addPanelInc().then(function (ok) {
 				if (!ok) { alert(_('补写 include 失败（需要写 config.dae 的权限）')); return false; }
-				changed = true;
 				return true;
 			});
 		}
@@ -135,55 +118,34 @@ function openPanel() {
 		return step.then(function (go) {
 			if (!go) return;
 
-			/* ③ 面板文件缺失 → 下载 */
-			return L.resolveDefault(getPanelInfo(), {}).then(function (i2) {
-				if (i2 && i2.has_ui) return i2;
-				return installDashboard(i2 || {}).then(function (ok) {
-					if (!ok) return null;
-					changed = true;
-					return L.resolveDefault(getPanelInfo(), {});
+			/* ③ 没设令牌 → 让用户填；令牌进 api.dae 要重启才生效 */
+			var step2 = Promise.resolve(true);
+			if (!info.has_secret) {
+				step2 = askToken().then(function (ok) {
+					if (ok) changed = true;
+					return ok;
 				});
-			}).then(function (i3) {
-				if (!i3) return;
+			}
 
-				/* ④ 没设令牌 → 让用户填（init 不再自动生成） */
-				var chain2 = Promise.resolve(true);
-				if (!i3.has_secret) {
-					chain2 = askToken().then(function (ok) {
-						if (!ok) return false;
-						return L.resolveDefault(getPanelInfo(), {}).then(function (i4) {
-							if (!i4.has_secret) {
-								alert(_('令牌没有写进配置，面板无法启用。'));
-								return false;
-							}
-							i3 = i4;
-							return true;
-						});
+			return step2.then(function (go2) {
+				if (!go2) return;
+
+				/* ④ API 未启用 → 启用（会重启服务） */
+				if (!info.enabled) {
+					if (!confirm(_('面板后端（dae 原生 API）未启用。现在启用并重启 joey？连接会瞬断。')))
+						return;
+					changed = true;
+				}
+
+				/* ⑤ 配置有变，或已启用却没在监听 → 重启一次 */
+				if (changed || !info.listening) {
+					return setPanelState(true).then(function (ok) {
+						if (!ok) { alert(_('启用失败')); return; }
+						return openWhenReady(8);
 					});
 				}
 
-				return chain2.then(function (go2) {
-					if (!go2) return;
-
-					/* ⑤ API 未启用 → 启用（会重启服务） */
-					if (!i3.enabled) {
-						if (!confirm(_('面板后端（dae 原生 API）未启用。现在启用并重启 joey？连接会瞬断。')))
-							return;
-						return setPanelState(true).then(function (ok) {
-							if (!ok) { alert(_('启用失败')); return; }
-							return openWhenReady(8);
-						});
-					}
-
-					/* ⑥ include / 面板文件 / 令牌刚改过 → 重启后才生效 */
-					if (changed) {
-						return setPanelState(true).then(function () {
-							return openWhenReady(8);
-						});
-					}
-
-					return openWhenReady(8);
-				});
+				return openWhenReady(8);
 			});
 		});
 	});

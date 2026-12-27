@@ -6,8 +6,7 @@
 				"luci.joey": [
 					"getInitStatus",
 					"getMem",
-					"getPanelInfo",
-					"getPanelInstallStatus"
+					"getPanelInfo"
 				]
 			},
 			"file": {
@@ -24,8 +23,7 @@
 					"clearLog",
 					"setPanelState",
 					"setPanelSecret",
-					"addPanelInclude",
-					"installPanel"
+					"addPanelInclude"
 				],
 				"uci": [
 					"get",

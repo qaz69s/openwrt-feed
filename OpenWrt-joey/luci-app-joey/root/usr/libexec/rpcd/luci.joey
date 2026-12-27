@@ -125,27 +125,33 @@ clear_log() {
 	fi
 }
 
-# ── Web 面板（dae 原生 API + doona 前端）──────────────────────────────────────
-PANEL_LOG="/tmp/joey_dashboard_download.log"
-PANEL_STATUS="/tmp/joey_dashboard_download.status"
-PANEL_SCRIPT="/usr/share/joey/download_dashboard.sh"
+# ── Web 面板（dae 原生 API + zashboard 前端，joey-zashboard 包自带）──────────────────────────────────────
+PANEL_UI_DEFAULT="/usr/share/joey/zashboard"
 
 # getPanelInfo: UCI 状态 + 面板文件是否就位 + 主配置是否已 include api.dae
 _panel_info() {
-	local enabled listen secret ui cfg host port has_ui=0 has_inc=0 running=0
+	local enabled listen secret ui cfg host port has_ui=0 has_inc=0 running=0 listening=0
 
 	config_load "$NAME"
 	config_get_bool enabled settings api_enabled 0
 	config_get listen  settings api_listen  '0.0.0.0:9527'
 	config_get secret  settings api_secret  ''
-	config_get ui      settings api_ui      '/etc/joey/doona'
+	config_get ui      settings api_ui      "$PANEL_UI_DEFAULT"
 	config_get cfg     settings config_file '/etc/joey/config.dae'
 
 	host="${listen%:*}"
 	port="${listen##*:}"
 	[ -f "$ui/index.html" ] && has_ui=1
-	[ -f "$cfg" ] && grep -q 'api\.dae' "$cfg" 2>/dev/null && has_inc=1
+	[ -f "$cfg" ] && grep -Eq '^[[:space:]]*api\.dae' "$cfg" 2>/dev/null && has_inc=1
 	is_running "$NAME" && running=1
+	# 真正检查 API 端口是否在监听，而不是只看 UCI
+	if [ "$running" = 1 ]; then
+		if command -v netstat >/dev/null 2>&1; then
+			netstat -ltn 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]" && listening=1
+		else
+			listening=1
+		fi
+	fi
 
 	json_init
 	json_add_boolean enabled      "$enabled"
@@ -158,6 +164,7 @@ _panel_info() {
 	json_add_boolean has_secret   "$([ -n "$secret" ] && echo 1 || echo 0)"
 	json_add_boolean has_include  "$has_inc"
 	json_add_boolean running      "$running"
+	json_add_boolean listening    "$listening"
 	json_dump; json_cleanup
 }
 
@@ -193,7 +200,7 @@ _panel_add_include() {
 	config_get cfg settings config_file '/etc/joey/config.dae'
 
 	[ -f "$cfg" ] || { print_json_bool result 0; return; }
-	if grep -q 'api\.dae' "$cfg" 2>/dev/null; then
+	if grep -Eq '^[[:space:]]*api\.dae' "$cfg" 2>/dev/null; then
 		print_json_bool result 1
 		return
 	fi
@@ -214,40 +221,6 @@ _panel_add_include() {
 	print_json_bool result 1
 }
 
-# installPanel <url>: 后台下载并解压 doona 到 api_ui
-_panel_install() {
-	local url="$1" ui
-
-	case "$url" in
-		http://*|https://*) ;;
-		*) print_json_bool result 0; return ;;
-	esac
-	# 拒绝空白字符与引号，避免命令行注入
-	case "$url" in
-		*[[:space:]\'\"\`]*) print_json_bool result 0; return ;;
-	esac
-
-	config_load "$NAME"
-	config_get ui settings api_ui '/etc/joey/doona'
-
-	[ -x "$PANEL_SCRIPT" ] || { print_json_bool result 0; return; }
-
-	rm -f "$PANEL_STATUS"
-	/bin/sh "$PANEL_SCRIPT" "$ui" "$url" >/dev/null 2>&1 &
-	print_json_bool result 1
-}
-
-# getPanelInstallStatus: 下载脚本的进度（前端轮询）
-_panel_install_status() {
-	local status=""
-
-	[ -f "$PANEL_STATUS" ] && status="$(cat "$PANEL_STATUS" 2>/dev/null)"
-
-	json_init
-	json_add_string 'status' "${status:-IDLE}"
-	json_add_string 'log'    "$(tail -n 40 "$PANEL_LOG" 2>/dev/null)"
-	json_dump; json_cleanup
-}
 
 # ── RPC dispatcher ─────────────────────────────────────────────────────────────
 case "$1" in
@@ -272,10 +245,6 @@ case "$1" in
 			json_add_string 'secret' "secret"
 		json_close_object
 		json_add_object "addPanelInclude"; json_close_object
-		json_add_object "installPanel"
-			json_add_string 'url' "url"
-		json_close_object
-		json_add_object "getPanelInstallStatus"; json_close_object
 		json_dump; json_cleanup
 		;;
 	call)
@@ -306,11 +275,5 @@ case "$1" in
 				_panel_set_secret "$secret" ;;
 			addPanelInclude)
 				_panel_add_include ;;
-			installPanel)
-				read -r input; json_load "$input"
-				json_get_var url 'url'; json_cleanup
-				_panel_install "$url" ;;
-			getPanelInstallStatus)
-				_panel_install_status ;;
 		esac ;;
 esac
