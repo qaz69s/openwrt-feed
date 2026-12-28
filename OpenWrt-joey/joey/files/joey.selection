@@ -75,43 +75,47 @@ save() {
 	local cur
 	cur="$(snapshot)" || return 1
 	[ -f "$STATE" ] && [ "$cur" = "$(cat "$STATE")" ] && return 0
-	if [ -z "$cur" ]; then
-		[ -f "$STATE" ] && rm -f "$STATE"
-	else
-		printf '%s\n' "$cur" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
-	fi
+	# 当前没有任何手选/pin 时不清空文件：防止重载后恢复失败被空状态覆盖
+	[ -n "$cur" ] || return 0
+	printf '%s\n' "$cur" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
 	log "saved $(echo "$cur" | grep -c .) selection(s)"
 }
 
 restore() {
-	local gid net mid n=0
+	local gid net mid n=0 fail=0
 	[ -s "$STATE" ] || return 0
 	while read -r gid net mid; do
 		[ -n "$mid" ] || continue
 		if api PUT "/groups/$gid/selection" "{\"member_id\":\"$mid\",\"network\":\"$net\"}" >/dev/null; then
 			n=$((n + 1))
 		else
-			log "restore failed: $gid $net $mid (group/node gone?)"
+			fail=$((fail + 1))
+			[ "$1" = last ] && log "restore failed: $gid $net $mid (group/node gone?)"
 		fi
 	done < "$STATE"
+	[ "$fail" = 0 ] || [ "$1" = last ] || return 1
 	log "restored $n selection(s)"
 }
 
 keep() {
-	local last="" gen
+	# 每 2 秒看一次 generation（一个很轻的 GET），换代就立刻恢复；每 30 秒才比较并保存一次
+	local last="" gen tick=0 try=0
 	while :; do
 		if load_api && gen="$(generation)" && [ -n "$gen" ]; then
 			if [ "$gen" != "$last" ]; then
 				# 新 generation：引擎刚启动或刚 reload，选择已清空 → 恢复，不要用空状态覆盖文件
-				sleep 3
-				restore
-				last="$gen"
-			else
+				# 新引擎可能还没完全就绪：失败就 2 秒后重试，最多 10 次
+				try=$((try + 1))
+				if [ "$try" -ge 10 ]; then restore last; else restore; fi && { last="$gen"; try=0; tick=0; }
+				[ "$try" -ge 10 ] && { last="$gen"; try=0; tick=0; }
+			elif [ "$tick" -ge "$INTERVAL" ]; then
 				save
+				tick=0
 			fi
-			sleep "$INTERVAL"
+			sleep 2
+			tick=$((tick + 2))
 		else
-			sleep 5
+			sleep 2
 		fi
 	done
 }
