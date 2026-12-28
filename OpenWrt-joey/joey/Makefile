@@ -5,13 +5,13 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey
-PKG_VERSION:=2.1.2
-PKG_RELEASE:=8
+PKG_VERSION:=2.1.3
+PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
-PKG_SOURCE_VERSION:=460cec77f4365abfd9ea6fae04b66466dd4861cb
-PKG_MIRROR_HASH:=0c36ce32906d0bc4adfba0a86d0b917b22cf441199f6ba75350d81f60aedc85e
+PKG_SOURCE_VERSION:=0d85246c7aec30ca02bf82fcae213587f162de5c
+PKG_MIRROR_HASH:=skip
 
 PKG_LICENSE:=AGPL-3.0-only
 PKG_LICENSE_FILE:=LICENSE
@@ -32,7 +32,7 @@ include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/bpf.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
 
-# dae v2.1.2 needs go >= 1.27; SDK ships 1.26, let go fetch the newer toolchain
+# dae v2.1.3 needs go >= 1.27; SDK ships 1.26, let go fetch the newer toolchain
 GO_PKG_BUILD_VARS += GOTOOLCHAIN=go1.27.5
 
 define Package/joey
