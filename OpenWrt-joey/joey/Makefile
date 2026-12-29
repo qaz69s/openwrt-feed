@@ -6,14 +6,16 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey
 PKG_VERSION:=2.1.3
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
-PKG_SOURCE_VERSION:=0d85246c7aec30ca02bf82fcae213587f162de5c
+# qaz69s/dae tsubasa branch: upstream v2.1.3 + native tsubasa:// outbound
+PKG_SOURCE_URL:=https://github.com/qaz69s/dae.git
+PKG_SOURCE_VERSION:=8ffb0ce792ead8b19dc7c22a1cee0d52824a87c5
 PKG_MIRROR_HASH:=skip
 
-PKG_LICENSE:=AGPL-3.0-only
+# tsubasa dependency is PolyForm-Noncommercial-1.0.0: noncommercial use only
+PKG_LICENSE:=AGPL-3.0-only PolyForm-Noncommercial-1.0.0
 PKG_LICENSE_FILE:=LICENSE
 PKG_MAINTAINER:=luci-app-joey contributors
 
@@ -24,7 +26,7 @@ PKG_BUILD_FLAGS:=no-mips16
 GO_PKG:=github.com/daeuniverse/dae
 GO_PKG_EXCLUDES:=control/kern/tests
 GO_PKG_LDFLAGS_X:= \
-	$(GO_PKG)/cmd.Version=$(PKG_VERSION) \
+	$(GO_PKG)/cmd.Version=$(PKG_VERSION)-tsubasa \
 	$(GO_PKG)/common/consts.MaxMatchSetLen_=1024
 GO_PKG_TAGS:=trace
 
