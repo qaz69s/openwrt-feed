@@ -7,11 +7,11 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey-zashboard
 PKG_VERSION:=3.30.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/qaz69s/zashboard.git
-PKG_SOURCE_VERSION:=1971ea99c53dd45dd662675f5aa94563f6aec44e
+PKG_SOURCE_VERSION:=a29e2c059b960e3daa3ed0fa59857ab00aea55be
 PKG_MIRROR_HASH:=skip
 
 PKG_LICENSE:=MIT
