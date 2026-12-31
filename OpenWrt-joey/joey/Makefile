@@ -5,13 +5,13 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey
-PKG_VERSION:=2.1.3
-PKG_RELEASE:=10
+PKG_VERSION:=2.1.4
+PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 # qaz69s/dae tidal branch: upstream v2.1.3 + native tsubasa:// and tidal:// outbounds
 PKG_SOURCE_URL:=https://github.com/qaz69s/dae.git
-PKG_SOURCE_VERSION:=a3dfc44274f2adaa9879051bb6e80c468f0fb255
+PKG_SOURCE_VERSION:=735af0d1cd52d0a0aa933c57bc7acdad9ad1e8e6
 PKG_MIRROR_HASH:=skip
 
 # tsubasa dependency is PolyForm-Noncommercial-1.0.0: noncommercial use only
