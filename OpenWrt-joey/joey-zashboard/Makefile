@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: MIT
 #
 # zashboard (qaz69s fork, dae native API support), prebuilt FONT=none dist.
-# Source branch gh-pages-no-fonts holds only the built static files.
+# Source: dist-no-fonts.zip from the qaz69s/zashboard GitHub release
+# (Actions -> Manual Release), the same file dae's online upgrade installs.
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey-zashboard
 PKG_VERSION:=3.30.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/qaz69s/zashboard.git
-PKG_SOURCE_VERSION:=143f543f4c71c3376b2eb98963e0a72484c87215
-PKG_MIRROR_HASH:=skip
+PKG_SOURCE:=zashboard-dist-no-fonts-$(PKG_VERSION).zip
+PKG_SOURCE_URL:=https://github.com/qaz69s/zashboard/releases/download/v$(PKG_VERSION)/dist-no-fonts.zip?
+PKG_HASH:=a819c83c3850a150dc841529b8c6ee970abeaccbbdda812b0d9386b4f44a245f
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=qaz69s
@@ -33,11 +33,14 @@ define Package/joey-zashboard/description
   under /ui/. Installed to /usr/share/joey/zashboard.
 endef
 
-# 构建目录里会生成 ipkg-all/.pkgdir 等，先把源码挪进 www/，安装时只拷 www/
+# zip 里是单个顶层目录 dist/，解压后挪成 www/，安装时只拷 www/
 define Build/Prepare
-	$(call Build/Prepare/Default)
-	cd $(PKG_BUILD_DIR) && mkdir -p www && \
-		find . -mindepth 1 -maxdepth 1 ! -name www ! -name '.*' -exec mv {} www/ \;
+	mkdir -p $(PKG_BUILD_DIR)
+	unzip -q -o $(DL_DIR)/$(PKG_SOURCE) -d $(PKG_BUILD_DIR)/unpack
+	rm -rf $(PKG_BUILD_DIR)/www
+	mv $(PKG_BUILD_DIR)/unpack/dist $(PKG_BUILD_DIR)/www
+	rm -rf $(PKG_BUILD_DIR)/unpack
+	test -f $(PKG_BUILD_DIR)/www/index.html
 endef
 
 define Build/Compile
