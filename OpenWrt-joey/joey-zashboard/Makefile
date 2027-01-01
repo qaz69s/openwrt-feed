@@ -7,12 +7,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=joey-zashboard
-PKG_VERSION:=3.30.0
-PKG_RELEASE:=5
+PKG_VERSION:=3.30.6
+PKG_RELEASE:=1
 
 PKG_SOURCE:=zashboard-dist-no-fonts-$(PKG_VERSION).zip
 PKG_SOURCE_URL:=https://github.com/qaz69s/zashboard/releases/download/v$(PKG_VERSION)/dist-no-fonts.zip?
-PKG_HASH:=a819c83c3850a150dc841529b8c6ee970abeaccbbdda812b0d9386b4f44a245f
+PKG_HASH:=d4c15ed53e793c38ab63ca014f4544a4adc796f40003f2dbbd75c0f72ec37e76
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=qaz69s
