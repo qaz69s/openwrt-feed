@@ -1,0 +1,62 @@
+name: joey-sync
+
+# Follows qaz69s/dae's newest release: when it is newer than joey's
+# PKG_VERSION, point joey at that release's commit, reset PKG_RELEASE and
+# rebuild joey. qaz69s/dae's Tsubasa Sync cuts those releases.
+
+on:
+  schedule:
+    - cron: '0 22 * * *' # 06:00 Asia/Shanghai, after dae's Tsubasa Sync
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: joey-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MK: OpenWrt-joey/joey/Makefile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Compare with the latest dae release
+        id: check
+        run: |
+          tag="$(gh api repos/qaz69s/dae/releases/latest -q .tag_name)"
+          latest="${tag#v}"
+          current="$(sed -n 's/^PKG_VERSION:=//p' "$MK")"
+          echo "current=$current latest=$latest"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          newest="$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n1)"
+          if [ "$latest" != "$current" ] && [ "$newest" = "$latest" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bump joey
+        if: steps.check.outputs.update == 'true'
+        run: |
+          tag="${{ steps.check.outputs.tag }}"
+          sha="$(gh api "repos/qaz69s/dae/commits/$tag" -q .sha)"
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${{ steps.check.outputs.latest }}/; s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/; s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=$sha/" "$MK"
+          git diff "$MK"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$MK"
+          git commit -m "joey ${{ steps.check.outputs.latest }}-r1: 跟随 qaz69s/dae $tag (${sha:0:7})"
+          git push origin HEAD:main
+
+      - name: Build joey
+        if: steps.check.outputs.update == 'true'
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref main -f packages=joey
